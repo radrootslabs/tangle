@@ -11,6 +11,7 @@ usage:
   tangle config validate --config PATH
   tangle config inspect --config PATH --redacted
   tangle tenant list --config PATH
+  tangle tenant adopt --config PATH --tenant TENANT_ID --input RECOVERY_COPY
   tangle tenant backup --config PATH --tenant TENANT_ID --output PATH
   tangle tenant restore --config PATH --tenant TENANT_ID --input PATH --target-data-dir PATH
   tangle tenant export --config PATH --tenant TENANT_ID --output PATH";
@@ -23,6 +24,7 @@ pub enum TangleCommand {
     ConfigValidate,
     ConfigInspect,
     TenantList,
+    TenantAdopt,
     TenantBackup,
     TenantRestore,
     TenantExport,
@@ -37,6 +39,7 @@ impl TangleCommand {
             Self::ConfigValidate => "config validate",
             Self::ConfigInspect => "config inspect",
             Self::TenantList => "tenant list",
+            Self::TenantAdopt => "tenant adopt",
             Self::TenantBackup => "tenant backup",
             Self::TenantRestore => "tenant restore",
             Self::TenantExport => "tenant export",
@@ -201,6 +204,7 @@ where
         },
         "tenant" => match args.next().as_deref() {
             Some("list") => TangleCommand::TenantList,
+            Some("adopt") => TangleCommand::TenantAdopt,
             Some("backup") => TangleCommand::TenantBackup,
             Some("restore") => TangleCommand::TenantRestore,
             Some("export") => TangleCommand::TenantExport,
@@ -238,7 +242,12 @@ where
                 };
                 tenant_id = Some(value);
             }
-            "--input" if command == TangleCommand::TenantRestore => {
+            "--input"
+                if matches!(
+                    command,
+                    TangleCommand::TenantRestore | TangleCommand::TenantAdopt
+                ) =>
+            {
                 if input_path.is_some() {
                     return Err(TangleCliError::RepeatedOption("--input"));
                 }
@@ -489,6 +498,7 @@ fn command_accepts_config(command: TangleCommand) -> bool {
             | TangleCommand::ConfigValidate
             | TangleCommand::ConfigInspect
             | TangleCommand::TenantList
+            | TangleCommand::TenantAdopt
             | TangleCommand::TenantBackup
             | TangleCommand::TenantRestore
             | TangleCommand::TenantExport
@@ -498,7 +508,10 @@ fn command_accepts_config(command: TangleCommand) -> bool {
 fn command_accepts_tenant(command: TangleCommand) -> bool {
     matches!(
         command,
-        TangleCommand::TenantBackup | TangleCommand::TenantRestore | TangleCommand::TenantExport
+        TangleCommand::TenantAdopt
+            | TangleCommand::TenantBackup
+            | TangleCommand::TenantRestore
+            | TangleCommand::TenantExport
     )
 }
 
@@ -529,7 +542,7 @@ mod tests {
     fn usage_lists_only_v2_command_surface() {
         assert_eq!(
             usage_output(),
-            "usage:\n  tangle [--version]\n  tangle run --config PATH\n  tangle config validate --config PATH\n  tangle config inspect --config PATH --redacted\n  tangle tenant list --config PATH\n  tangle tenant backup --config PATH --tenant TENANT_ID --output PATH\n  tangle tenant restore --config PATH --tenant TENANT_ID --input PATH --target-data-dir PATH\n  tangle tenant export --config PATH --tenant TENANT_ID --output PATH"
+            "usage:\n  tangle [--version]\n  tangle run --config PATH\n  tangle config validate --config PATH\n  tangle config inspect --config PATH --redacted\n  tangle tenant list --config PATH\n  tangle tenant adopt --config PATH --tenant TENANT_ID --input RECOVERY_COPY\n  tangle tenant backup --config PATH --tenant TENANT_ID --output PATH\n  tangle tenant restore --config PATH --tenant TENANT_ID --input PATH --target-data-dir PATH\n  tangle tenant export --config PATH --tenant TENANT_ID --output PATH"
         );
     }
 

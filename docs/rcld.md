@@ -221,6 +221,19 @@ standalone functional acceptance, independent conformance, and target capacity.
   workspace tests passed before the final log redaction, then 292 affected
   tests passed with that change. Full workload measurement remains TANGLE-09.
 
+### TANGLE-05 storage identity evidence
+
+- Serving, backup, export, and offline adoption share an exclusive store lock.
+  Cloned runtime handles retain it for the full lifetime of their Pocket access.
+  A persisted identity record binds the tenant ID, schema, canonical relay URL,
+  and relay public key before serving. An unbound populated store requires an
+  explicit offline `tenant adopt` with a hash-matching independent recovery copy.
+- Locked all-target workspace check, format, strict Clippy and all 294 affected
+  tests passed through the scoped rerun. Tests exercised lock contention and
+  lifetime, mismatched identity, offline preimage validation, exact COUNT and
+  HLL boundaries, and independent event and signed group state after restart.
+  An actual retained-store adoption remains subject to A.2.
+
 ## Handoff step disposition
 
 `Reuse` identifies current code or tests to preserve and requalify.

@@ -11,6 +11,7 @@ description = "Service runtime for the Tangle relay"
 axum = { version = "0.8", features = ["ws"] }
 getrandom = "0.3"
 http = "1"
+libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.10"

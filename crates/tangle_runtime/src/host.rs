@@ -6,6 +6,7 @@ use crate::{
     ops::BaseRelayReadinessCheckStatus,
     resource_limits::RelayResourceLimiter,
     runtime::{RelayRuntime, RelayRuntimeHandle, TangleShutdownSignal},
+    store_authority::TenantStoreAuthority,
     tenant::{CanonicalHost, TenantId, TenantRelayUrl, TenantSchema},
 };
 use http::{HeaderMap, header, uri::Authority};
@@ -506,9 +507,10 @@ fn open_tenant_runtime(
     config: &TangleHostRuntimeConfigSet,
     tenant: &TenantRuntimeConfig,
 ) -> Result<RelayRuntime, BaseRelayError> {
+    let authority = TenantStoreAuthority::for_serving(tenant)?;
     let runtime_config = tenant
         .to_base_relay_runtime_config(config.host().listen_addr(), config.host().tracing().clone());
-    RelayRuntime::open(runtime_config)
+    RelayRuntime::open(runtime_config).map(|runtime| runtime.with_store_authority(authority))
 }
 
 fn registry_ready(active_tenant_count: usize) -> BaseRelayReadinessCheckStatus {
@@ -611,6 +613,41 @@ mod tests {
         assert_eq!(host.metrics_snapshot().inactive_tenants(), 0);
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn cloned_tenant_runtime_keeps_store_exclusive_after_host_drop() {
+        let root = temp_root("store-lock-lifetime");
+        let config = config_set(
+            &root,
+            vec![tenant_config(
+                &root,
+                "alpha",
+                "alpha",
+                "alpha.relay.test",
+                false,
+                9,
+            )],
+        );
+        let host = TangleHostRuntime::open(config.clone()).expect("host");
+        let runtime = host
+            .registry()
+            .active_tenants()
+            .next()
+            .expect("tenant")
+            .runtime()
+            .clone();
+        drop(host);
+        let error =
+            TangleHostRuntime::open(config.clone()).expect_err("cloned handle keeps store locked");
+        assert!(
+            error
+                .message()
+                .contains("exclusive store lock is unavailable")
+        );
+        drop(runtime);
+        drop(TangleHostRuntime::open(config).expect("lock released after runtime drop"));
+        std::fs::remove_dir_all(root).expect("remove fixture");
     }
 
     #[test]

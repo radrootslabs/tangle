@@ -75,6 +75,13 @@ async fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         },
+        tangle::TangleCommand::TenantAdopt => match run_tenant_adopt(&invocation) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::from(2)
+            }
+        },
         tangle::TangleCommand::TenantRestore => match run_tenant_restore(&invocation) {
             Ok(output) => {
                 println!("{output}");
@@ -138,6 +145,13 @@ fn run_tenant_backup(invocation: &tangle::TangleInvocation) -> Result<String, St
     let tenant = tenant_id_or_error(invocation)?;
     let output = output_path_or_error(invocation)?;
     tangle::backup_tenant(&config, &tenant, &output, invocation.include_secrets())
+}
+
+fn run_tenant_adopt(invocation: &tangle::TangleInvocation) -> Result<(), String> {
+    let config = config_path_or_error(invocation)?;
+    let tenant = tenant_id_or_error(invocation)?;
+    let input = input_path_or_error(invocation)?;
+    tangle_runtime::adopt_tenant_store(&config, &tenant, std::path::Path::new(&input))
 }
 
 fn run_tenant_restore(invocation: &tangle::TangleInvocation) -> Result<String, String> {

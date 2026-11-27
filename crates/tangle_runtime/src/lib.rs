@@ -20,7 +20,10 @@ pub mod resource_limits;
 pub mod runtime;
 pub mod server;
 pub mod session;
+mod store_authority;
 pub mod tenant;
+
+pub use store_authority::adopt_tenant_store;
 
 use std::{fmt, fs, path::Path, path::PathBuf};
 

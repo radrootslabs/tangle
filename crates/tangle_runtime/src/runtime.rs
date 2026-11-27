@@ -27,6 +27,7 @@ use crate::{
         live::LiveSubscriptionSet,
         outbound::{RuntimeRelayMessage, protocol_control_messages},
     },
+    store_authority::TenantStoreAuthority,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -62,6 +63,7 @@ pub struct RelayRuntime {
     metrics: TangleRuntimeMetrics,
     shutdown: TangleShutdownSignal,
     hooks: Arc<dyn RelayRuntimeHooks>,
+    store_authority: Option<TenantStoreAuthority>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -856,7 +858,13 @@ impl RelayRuntime {
             limits,
             shutdown: TangleShutdownSignal::new(),
             hooks,
+            store_authority: None,
         })
+    }
+
+    pub(crate) fn with_store_authority(mut self, authority: TenantStoreAuthority) -> Self {
+        self.store_authority = Some(authority);
+        self
     }
 
     pub fn config(&self) -> &BaseRelayRuntimeConfig {
@@ -920,6 +928,7 @@ struct RelayRuntimeShared {
     metrics: TangleRuntimeMetrics,
     shutdown: TangleShutdownSignal,
     hooks: Arc<dyn RelayRuntimeHooks>,
+    _store_authority: Option<TenantStoreAuthority>,
 }
 
 impl RelayRuntimeShared {
@@ -934,6 +943,7 @@ impl RelayRuntimeShared {
             metrics,
             shutdown,
             hooks,
+            store_authority,
         } = runtime;
         let store = relay.store_handle();
         let groups = relay.group_service_handle();
@@ -948,6 +958,7 @@ impl RelayRuntimeShared {
             metrics,
             shutdown,
             hooks,
+            _store_authority: store_authority,
         }
     }
 

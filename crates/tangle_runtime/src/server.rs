@@ -863,9 +863,17 @@ mod tests {
     async fn tangle_http_router_enforces_host_ops_config() {
         let root = temp_root("http-router-ops-config");
         let _ = std::fs::remove_dir_all(&root);
-        let inventory_enabled = ready_runtime(host_runtime_with_ops(&root, true, true));
-        let inventory_disabled = ready_runtime(host_runtime_with_ops(&root, true, false));
-        let ops_disabled = ready_runtime(host_runtime_with_ops(&root, false, true));
+        let inventory_enabled = ready_runtime(host_runtime_with_ops(
+            &root.join("inventory-on"),
+            true,
+            true,
+        ));
+        let inventory_disabled = ready_runtime(host_runtime_with_ops(
+            &root.join("inventory-off"),
+            true,
+            false,
+        ));
+        let ops_disabled = ready_runtime(host_runtime_with_ops(&root.join("ops-off"), false, true));
 
         let tenants = host_ops_response(
             &tangle_http_router(inventory_enabled),

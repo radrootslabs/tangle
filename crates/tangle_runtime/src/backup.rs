@@ -1,6 +1,11 @@
 #![forbid(unsafe_code)]
 
-use crate::{TANGLE_RELAY_VERSION, config::TenantRuntimeConfig, load_tangle_host_runtime_config};
+use crate::{
+    TANGLE_RELAY_VERSION,
+    config::TenantRuntimeConfig,
+    load_tangle_host_runtime_config,
+    store_authority::{STORE_LOCK, TenantStoreAuthority},
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -107,6 +112,8 @@ pub fn backup_tenant(request: TenantBackupRequest<'_>) -> Result<TenantBackupRep
             tenant.tenant_id().as_str()
         ));
     }
+    let _authority =
+        TenantStoreAuthority::for_offline(&tenant).map_err(|error| error.to_string())?;
     let output = PathBuf::from(request.output);
     prepare_empty_directory(&output, "backup output")?;
     let snapshot_path = output.join(POCKET_STORE_DIR);
@@ -205,8 +212,14 @@ pub(crate) fn load_selected_tenant_config(
         .tenants()
         .iter()
         .find(|tenant| tenant.tenant_id().as_str() == tenant_id)
-        .cloned()
         .ok_or_else(|| format!("tenant not found: {tenant_id}"))
+        .and_then(|tenant| {
+            if tenant.inactive() {
+                Err(format!("tenant is inactive: {tenant_id}"))
+            } else {
+                Ok(tenant.clone())
+            }
+        })
 }
 
 pub(crate) fn tenant_manifest_source(tenant: &TenantRuntimeConfig) -> TenantManifestSource {
@@ -312,6 +325,9 @@ fn copy_directory(source: &Path, target: &Path) -> Result<(), String> {
         .map_err(|error| format!("failed to read {}: {error}", source.display()))?;
     entries.sort_by_key(|entry| entry.path());
     for entry in entries {
+        if entry.file_name() == STORE_LOCK {
+            continue;
+        }
         let source_path = entry.path();
         let target_path = target.join(entry.file_name());
         let metadata = fs::symlink_metadata(&source_path)
@@ -647,6 +663,13 @@ mod tests {
         }
 
         fn store_event(&self, content: &str, created_at: u64) {
+            let tenant = super::load_selected_tenant_config(
+                self.host_config.to_str().expect("host config path"),
+                "alpha",
+            )
+            .expect("tenant");
+            let _authority = crate::store_authority::TenantStoreAuthority::for_serving(&tenant)
+                .expect("bind fixture store");
             let config =
                 PocketStoreConfig::new(&self.alpha_store, PocketSyncPolicy::FlushOnShutdown)
                     .expect("config");

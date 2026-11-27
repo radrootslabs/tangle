@@ -6,6 +6,7 @@ use crate::{
         TANGLE_SPEC_VERSION, file_sha256_hex, load_selected_tenant_config, now_unix_seconds,
         tenant_manifest_source, write_json_file,
     },
+    store_authority::TenantStoreAuthority,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -74,6 +75,8 @@ pub fn export_tenant(request: TenantExportRequest<'_>) -> Result<TenantExportRep
             manifest_path.display()
         ));
     }
+    let _authority =
+        TenantStoreAuthority::for_offline(&tenant).map_err(|error| error.to_string())?;
     if let Some(parent) = output.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -261,6 +264,18 @@ mod tests {
         }
 
         fn store_event(&self, store: &Path, content: &str, created_at: u64) {
+            let name = if store == self.alpha_store {
+                "alpha"
+            } else {
+                "beta"
+            };
+            let tenant = super::load_selected_tenant_config(
+                self.host_config.to_str().expect("host config path"),
+                name,
+            )
+            .expect("tenant");
+            let _authority = crate::store_authority::TenantStoreAuthority::for_serving(&tenant)
+                .expect("bind fixture store");
             let config =
                 PocketStoreConfig::new(store, PocketSyncPolicy::FlushOnShutdown).expect("config");
             let handle = PocketStoreHandle::open(&config).expect("open");

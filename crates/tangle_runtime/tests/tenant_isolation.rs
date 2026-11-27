@@ -144,7 +144,28 @@ async fn tenant_isolation_public_events_counts_hll_and_live_fanout() {
     assert_eq!(beta_hll.len(), 512);
     assert_ne!(alpha_hll, beta_hll);
 
-    host.shutdown().await;
+    let restarted = RunningHost::start_in(host.stop().await, 600).await;
+    let mut alpha = connect_socket(restarted.address, "alpha.relay.test").await;
+    let mut beta = connect_socket(restarted.address, "beta.relay.test").await;
+    assert_eq!(
+        count_payload(
+            &mut alpha,
+            "alpha-after-restart",
+            json!({"ids":[shared.id().as_str(), beta_extra.id().as_str()]})
+        )
+        .await["count"],
+        1
+    );
+    assert_eq!(
+        count_payload(
+            &mut beta,
+            "beta-after-restart",
+            json!({"ids":[shared.id().as_str(), beta_extra.id().as_str()]})
+        )
+        .await["count"],
+        2
+    );
+    restarted.shutdown().await;
 }
 
 #[tokio::test]
@@ -364,7 +385,37 @@ async fn tenant_isolation_group_state_generated_signatures_and_delete_are_local(
         assert!(!metrics.contains(private_value));
     }
 
-    host.shutdown().await;
+    let restarted = RunningHost::start_in(host.stop().await, 600).await;
+    let mut alpha = connect_authenticated_socket(
+        restarted.address,
+        "alpha.relay.test",
+        "wss://alpha.relay.test",
+        FixtureKey::Owner,
+    )
+    .await;
+    let mut beta = connect_authenticated_socket(
+        restarted.address,
+        "beta.relay.test",
+        "wss://beta.relay.test",
+        FixtureKey::Owner,
+    )
+    .await;
+    let alpha_after_restart = req_closed_message(
+        &mut alpha,
+        "alpha-group-restart",
+        json!({"kinds":[KIND_GROUP_METADATA], "#d":[group_id]}),
+    )
+    .await;
+    let beta_after_restart = collect_req_events(
+        &mut beta,
+        "beta-group-restart",
+        json!({"kinds":[KIND_GROUP_METADATA], "#d":[group_id]}),
+    )
+    .await;
+    assert_eq!(alpha_after_restart, "restricted: group is unavailable");
+    assert_eq!(beta_after_restart, beta_generated);
+    assert_pocket_signature(&beta_after_restart[0]);
+    restarted.shutdown().await;
 }
 
 #[tokio::test]
@@ -470,6 +521,10 @@ impl RunningHost {
     async fn start(name: &str, event_per_ip_max_hits: u64) -> Self {
         let root = temp_root(name);
         let _ = std::fs::remove_dir_all(&root);
+        Self::start_in(root, event_per_ip_max_hits).await
+    }
+
+    async fn start_in(root: PathBuf, event_per_ip_max_hits: u64) -> Self {
         let runtime = host_runtime(&root, event_per_ip_max_hits);
         let shutdown_signal = runtime.shutdown_signal().clone();
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
@@ -484,6 +539,10 @@ impl RunningHost {
     }
 
     async fn shutdown(self) {
+        let _ = std::fs::remove_dir_all(self.stop().await);
+    }
+
+    async fn stop(self) -> PathBuf {
         self.shutdown_signal.request_shutdown();
         let report = timeout(Duration::from_secs(1), self.task)
             .await
@@ -491,7 +550,7 @@ impl RunningHost {
             .expect("task")
             .expect("serve");
         assert_eq!(report.listen_addr(), self.address);
-        let _ = std::fs::remove_dir_all(self.root);
+        self.root
     }
 }
 
