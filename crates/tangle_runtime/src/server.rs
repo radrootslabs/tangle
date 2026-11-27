@@ -6,6 +6,7 @@ use crate::{
     logging,
     nip11::{BaseRelayInfoConfig, BaseRelayInfoDocument, base_relay_info_response},
     ops::BaseRelayReadinessCheckStatus,
+    relay::core::CountHllSuppression,
     session::{TangleWebSocketSession, TangleWebSocketSessionOptions},
 };
 use axum::{
@@ -23,6 +24,20 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 
 const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const HLL_SUPPRESSION_METRICS: [(&str, CountHllSuppression); 3] = [
+    (
+        "tangle_hll_suppressed_ineligible_filter_total",
+        CountHllSuppression::IneligibleFilter,
+    ),
+    (
+        "tangle_hll_suppressed_group_visibility_total",
+        CountHllSuppression::GroupVisibility,
+    ),
+    (
+        "tangle_hll_suppressed_redacted_events_total",
+        CountHllSuppression::RedactedEvents,
+    ),
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TangleServeReport {
@@ -186,6 +201,7 @@ async fn tangle_root(
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
             }
             let tenant_runtime = tenant.runtime().clone();
+            let max_message_length = tenant_runtime.limits().max_message_length();
             let session = match tenant_runtime.auth_state().await {
                 Ok(auth) => TangleWebSocketSession::new_with_options(
                     tenant_runtime.limits(),
@@ -196,12 +212,15 @@ async fn tangle_root(
                     TangleWebSocketSessionOptions::new()
                         .with_peer_ip(Some(peer_addr.ip()))
                         .with_resource_limiter(Some(state.runtime.resources()))
+                        .with_tenant_subscription_limits(tenant.subscription_limits().clone())
                         .with_write_timeout(SOCKET_WRITE_TIMEOUT),
                 ),
                 Err(error) => Err(error),
             };
             match session {
                 Ok(session) => websocket
+                    .max_frame_size(max_message_length)
+                    .max_message_size(max_message_length)
                     .protocols(["nostr"])
                     .on_upgrade(move |socket| async move {
                         let _connection = connection;
@@ -224,8 +243,11 @@ async fn tangle_root(
     }
 }
 
-async fn tangle_host_ready(State(state): State<TangleHttpState>) -> Response {
-    if !state.runtime.config().host().ops().enabled() {
+async fn tangle_host_ready(
+    State(state): State<TangleHttpState>,
+    peer: ConnectInfo<SocketAddr>,
+) -> Response {
+    if !operator_request(&state, peer.0) {
         return host_ops_disabled_response();
     }
     let readiness = state.runtime.readiness_state();
@@ -249,8 +271,11 @@ async fn tangle_host_ready(State(state): State<TangleHttpState>) -> Response {
         .into_response()
 }
 
-async fn tangle_host_metrics(State(state): State<TangleHttpState>) -> Response {
-    if !state.runtime.config().host().ops().enabled() {
+async fn tangle_host_metrics(
+    State(state): State<TangleHttpState>,
+    peer: ConnectInfo<SocketAddr>,
+) -> Response {
+    if !operator_request(&state, peer.0) {
         return host_ops_disabled_response();
     }
     let metrics = state.runtime.metrics_snapshot();
@@ -266,6 +291,10 @@ async fn tangle_host_metrics(State(state): State<TangleHttpState>) -> Response {
     values.insert(
         "tangle_host_inactive_tenants".to_owned(),
         serde_json::json!(metrics.inactive_tenants()),
+    );
+    values.insert(
+        "tangle_host_failed_tenants".to_owned(),
+        serde_json::json!(metrics.failed_tenants()),
     );
     values.insert(
         "tangle_host_ws_connections_current".to_owned(),
@@ -287,35 +316,59 @@ async fn tangle_host_metrics(State(state): State<TangleHttpState>) -> Response {
         "tangle_readiness_ready".to_owned(),
         serde_json::json!(state.runtime.readiness_state().is_ready()),
     );
+    let mut tenant_metrics = serde_json::Map::new();
     for tenant in state.runtime.registry().active_tenants() {
-        let snapshot = tenant
-            .runtime()
-            .metrics()
-            .snapshot_with_readiness(tenant.runtime().readiness_handle().snapshot().is_ready());
-        let serde_json::Value::Object(snapshot) =
+        let runtime_metrics = tenant.runtime().metrics();
+        let snapshot = runtime_metrics.snapshot_with_readiness(
+            !state.runtime.shutdown_signal().requested()
+                && tenant.runtime().readiness_handle().snapshot().is_ready(),
+        );
+        let serde_json::Value::Object(mut snapshot) =
             serde_json::to_value(snapshot).expect("tenant metrics serialize")
         else {
             continue;
         };
-        for (key, value) in snapshot {
+        for (metric, reason) in HLL_SUPPRESSION_METRICS {
+            snapshot.insert(
+                metric.to_owned(),
+                serde_json::json!(runtime_metrics.hll_suppressions(reason)),
+            );
+        }
+        for (key, value) in &snapshot {
             if key == "tangle_readiness_ready" {
                 continue;
             }
             if let Some(value) = value.as_u64() {
                 let current = values
-                    .get(&key)
+                    .get(key)
                     .and_then(serde_json::Value::as_u64)
                     .unwrap_or(0);
-                values.insert(key, serde_json::json!(current.saturating_add(value)));
+                let aggregate = if key == "tangle_runtime_uptime_seconds" {
+                    current.max(value)
+                } else {
+                    current.saturating_add(value)
+                };
+                values.insert(key.clone(), serde_json::json!(aggregate));
             }
         }
+        tenant_metrics.insert(
+            tenant.tenant_id().as_str().to_owned(),
+            serde_json::Value::Object(snapshot),
+        );
     }
+    values.insert(
+        "tenant_metrics".to_owned(),
+        serde_json::Value::Object(tenant_metrics),
+    );
     Json(serde_json::Value::Object(values)).into_response()
 }
 
-async fn tangle_host_tenants(State(state): State<TangleHttpState>) -> Response {
+async fn tangle_host_tenants(
+    State(state): State<TangleHttpState>,
+    peer: ConnectInfo<SocketAddr>,
+) -> Response {
     let ops = state.runtime.config().host().ops();
-    if !ops.enabled() {
+    if !operator_request(&state, peer.0) {
         return host_ops_disabled_response();
     }
     if !ops.expose_tenant_inventory() {
@@ -341,6 +394,10 @@ async fn tangle_host_tenants(State(state): State<TangleHttpState>) -> Response {
         })
         .collect::<Vec<_>>();
     Json(serde_json::json!({ "tenants": tenants })).into_response()
+}
+
+fn operator_request(state: &TangleHttpState, peer: SocketAddr) -> bool {
+    state.runtime.config().host().ops().enabled() && peer.ip().is_loopback()
 }
 
 fn host_ops_disabled_response() -> Response {
@@ -707,6 +764,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri("/.well-known/tangle/ready")
+                    .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 39_001))))
                     .body(axum::body::Body::empty())
                     .expect("request"),
             )
@@ -717,6 +775,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri("/.well-known/tangle/metrics")
+                    .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 39_001))))
                     .body(axum::body::Body::empty())
                     .expect("request"),
             )
@@ -726,6 +785,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri("/.well-known/tangle/tenants")
+                    .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 39_001))))
                     .body(axum::body::Body::empty())
                     .expect("request"),
             )
@@ -773,6 +833,11 @@ mod tests {
         let metrics_value =
             serde_json::from_slice::<serde_json::Value>(&metrics_body).expect("json");
         assert_eq!(metrics_value["tangle_readiness_ready"], true);
+        assert_eq!(metrics_value["tangle_host_failed_tenants"], 0);
+        assert_eq!(
+            metrics_value["tenant_metrics"]["test-relay"]["tangle_readiness_ready"],
+            true
+        );
         assert_eq!(metrics_value["tangle_host_active_tenants"], 1);
         assert_eq!(metrics_value["tangle_ws_connections_current"], 0);
         assert_eq!(metrics_value["tangle_stored_event_offsets_total"], 0);
@@ -842,6 +907,33 @@ mod tests {
         assert_eq!(nip11_json["name"], "Radroots Test Relay");
 
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn operator_surfaces_reject_non_loopback_peers_even_with_forwarding_headers() {
+        let root = temp_root("operator-peers");
+        let router = tangle_http_router(host_runtime(&root));
+        for path in [
+            "/.well-known/tangle/ready",
+            "/.well-known/tangle/metrics",
+            "/.well-known/tangle/tenants",
+        ] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(path)
+                        .header("x-forwarded-for", "127.0.0.1")
+                        .extension(ConnectInfo(SocketAddr::from(([192, 0, 2, 1], 39_002))))
+                        .body(Body::empty())
+                        .expect("request"),
+                )
+                .await
+                .expect("response");
+            assert_eq!(response.status(), http::StatusCode::NOT_FOUND);
+        }
+        drop(router);
+        std::fs::remove_dir_all(root).expect("remove fixture");
     }
 
     #[tokio::test]
@@ -1351,6 +1443,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri(path)
+                    .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 39_001))))
                     .body(Body::empty())
                     .expect("request"),
             )

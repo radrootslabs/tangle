@@ -20,7 +20,8 @@ use crate::{
         core::{
             BaseRelay, BaseRelayCountQuery, BaseRelayCountReport, BaseRelayEventWrite,
             BaseRelayFilterLimitMode, BaseRelayLimits, BaseRelayQueryMetrics, BaseRelayQueryReport,
-            BaseRelayReqQuery, BaseRelayShutdownReport, matched_filter_context,
+            BaseRelayReqQuery, BaseRelayShutdownReport, CountHllSuppression,
+            matched_filter_context,
         },
         filter::{BaseRelayMatchedFilterContext, BaseRelayRequestedKinds},
         live::LiveSubscriptionSet,
@@ -1781,7 +1782,6 @@ impl RelayRuntimeHandle {
                 }
                 if !result.stored_offsets().is_empty() {
                     logging::log_event_stored(
-                        &event_id,
                         result.stored_offsets().len(),
                         self.inner.metrics.stored_event_offsets(),
                     );
@@ -1909,6 +1909,9 @@ impl RelayRuntimeHandle {
                     search_present,
                     auth,
                 )?;
+                if let Some(reason) = report.hll_suppression() {
+                    self.inner.metrics.record_hll_suppression(reason);
+                }
                 self.inner
                     .metrics
                     .record_query_metrics(report.query_metrics());
@@ -2464,6 +2467,7 @@ struct TangleRuntimeMetricsInner {
     query_returned_events: AtomicU64,
     query_redacted_events: AtomicU64,
     count_refusals: AtomicU64,
+    hll_suppressions: [AtomicU64; 3],
     broad_query_rejections: AtomicU64,
 }
 
@@ -2821,6 +2825,7 @@ impl TangleRuntimeMetrics {
                 query_returned_events: AtomicU64::new(0),
                 query_redacted_events: AtomicU64::new(0),
                 count_refusals: AtomicU64::new(0),
+                hll_suppressions: Default::default(),
                 broad_query_rejections: AtomicU64::new(0),
             }),
         }
@@ -2876,6 +2881,14 @@ impl TangleRuntimeMetrics {
 
     pub fn started_at(&self) -> Instant {
         self.inner.started_at
+    }
+
+    fn record_hll_suppression(&self, reason: CountHllSuppression) {
+        self.inner.hll_suppressions[reason as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn hll_suppressions(&self, reason: CountHllSuppression) -> u64 {
+        self.inner.hll_suppressions[reason as usize].load(Ordering::Relaxed)
     }
 
     pub fn active_sessions(&self) -> usize {

@@ -45,7 +45,8 @@ pub struct TangleWebSocketSession {
     auth: BaseAuthState,
     subscriptions: LiveSubscriptionSet,
     resource_limiter: Option<RelayResourceLimiter>,
-    subscription_permits: BTreeMap<SubscriptionId, RelaySubscriptionPermit>,
+    tenant_subscription_limits: Option<RelayResourceLimiter>,
+    subscription_permits: BTreeMap<SubscriptionId, SubscriptionPermits>,
     events: TangleEventReceiver,
     projection: RelayProjectionContext,
     keepalive: Option<TangleWebSocketKeepaliveConfig>,
@@ -54,10 +55,17 @@ pub struct TangleWebSocketSession {
 
 static NEXT_TANGLE_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
 
+#[derive(Debug)]
+struct SubscriptionPermits {
+    _host: Option<RelaySubscriptionPermit>,
+    _tenant: Option<RelaySubscriptionPermit>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct TangleWebSocketSessionOptions {
     peer_ip: Option<IpAddr>,
     resource_limiter: Option<RelayResourceLimiter>,
+    tenant_subscription_limits: Option<RelayResourceLimiter>,
     projection: RelayProjectionContext,
     keepalive: Option<TangleWebSocketKeepaliveConfig>,
     write_timeout: Option<Duration>,
@@ -123,6 +131,11 @@ impl TangleWebSocketSessionOptions {
 
     pub fn with_resource_limiter(mut self, resource_limiter: Option<RelayResourceLimiter>) -> Self {
         self.resource_limiter = resource_limiter;
+        self
+    }
+
+    pub(crate) fn with_tenant_subscription_limits(mut self, limits: RelayResourceLimiter) -> Self {
+        self.tenant_subscription_limits = Some(limits);
         self
     }
 
@@ -214,6 +227,7 @@ impl TangleWebSocketSession {
             auth,
             subscriptions,
             resource_limiter: options.resource_limiter,
+            tenant_subscription_limits: options.tenant_subscription_limits,
             subscription_permits: BTreeMap::new(),
             events,
             projection: options.projection,
@@ -547,6 +561,24 @@ impl TangleWebSocketSession {
             self.subscriptions
                 .ensure_can_subscribe(&subscription_id, &filters)?;
         }
+        let permits = if should_subscribe && !already_subscribed {
+            let host = self
+                .resource_limiter
+                .as_ref()
+                .map(|limits| limits.try_open_subscriptions(1))
+                .transpose()?;
+            let tenant = self
+                .tenant_subscription_limits
+                .as_ref()
+                .map(|limits| limits.try_open_subscriptions(1))
+                .transpose()?;
+            Some(SubscriptionPermits {
+                _host: host,
+                _tenant: tenant,
+            })
+        } else {
+            None
+        };
         let report = self
             .runtime
             .query_req_with_auth_report_with_projection_context(
@@ -559,24 +591,21 @@ impl TangleWebSocketSession {
             .await?;
         let closes_subscription = report.group_read_denied();
         let replies = report.into_messages();
-        if should_subscribe && !closes_subscription {
-            let host_permit = if already_subscribed {
-                None
-            } else {
-                self.resource_limiter
-                    .as_ref()
-                    .map(|resources| resources.try_open_subscriptions(1))
-                    .transpose()?
-            };
+        if closes_subscription || !should_subscribe {
+            if self.subscriptions.close(&subscription_id) == CloseResult::Closed {
+                self.subscription_permits.remove(&subscription_id);
+                metrics.record_subscriptions_closed(1);
+            }
+        } else {
             self.subscriptions
                 .subscribe(subscription_id.clone(), filters)?;
-            if let Some(permit) = host_permit {
+            if let Some(permit) = permits {
                 self.subscription_permits
                     .insert(subscription_id.clone(), permit);
             }
             if !already_subscribed {
                 metrics.record_subscription_opened();
-                logging::log_subscription_opened(self.connection_id, &subscription_id);
+                logging::log_subscription_opened(self.connection_id);
             }
         }
         Ok(replies)
@@ -1551,6 +1580,72 @@ mod tests {
         assert_eq!(session.active_subscription_count(), 0);
 
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn host_and_tenant_permits_are_reserved_before_queries_and_released_on_close() {
+        use super::TangleWebSocketSessionOptions;
+        use crate::resource_limits::RelayResourceLimiter;
+        let root = temp_root("tenant-subscription-cap");
+        let runtime =
+            RelayRuntimeHandle::new(RelayRuntime::open(runtime_config(&root)).expect("relay"));
+        let signal = TangleShutdownSignal::new();
+        let host = RelayResourceLimiter::new(2, 2);
+        let tenant = RelayResourceLimiter::for_tenant(1);
+        let options = TangleWebSocketSessionOptions::new()
+            .with_resource_limiter(Some(host.clone()))
+            .with_tenant_subscription_limits(tenant.clone());
+        let mut sessions = Vec::new();
+        for _ in 0..2 {
+            sessions.push(
+                TangleWebSocketSession::new_with_options(
+                    session_limits(8),
+                    signal.subscribe(),
+                    runtime.clone(),
+                    runtime.auth_state().await.expect("auth"),
+                    runtime.subscribe_events().await,
+                    options.clone(),
+                )
+                .expect("session"),
+            );
+        }
+        let req = || ClientMessage::Req {
+            subscription_id: SubscriptionId::new("live").expect("id"),
+            filters: vec![filter_from_value(&json!({"kinds":[1]})).expect("filter")],
+        };
+        sessions[0]
+            .handle_protocol_client_message_for_test(req())
+            .await
+            .expect("open");
+        sessions[0]
+            .handle_protocol_client_message_for_test(req())
+            .await
+            .expect("replace existing");
+        let queries = runtime.metrics().query_latency_count();
+        let error = sessions[1]
+            .handle_protocol_client_message_for_test(req())
+            .await
+            .expect_err("tenant cap");
+        assert_eq!(error.message(), "tenant total subscription limit exceeded");
+        assert_eq!(runtime.metrics().query_latency_count(), queries);
+        assert_eq!(host.active_subscriptions(), 1);
+        assert_eq!(tenant.active_subscriptions(), 1);
+
+        sessions[0]
+            .handle_protocol_client_message_for_test(ClientMessage::Close(
+                SubscriptionId::new("live").expect("id"),
+            ))
+            .await
+            .expect("close");
+        sessions[1]
+            .handle_protocol_client_message_for_test(req())
+            .await
+            .expect("reuse released capacity");
+        drop(sessions);
+        assert_eq!(host.active_subscriptions(), 0);
+        assert_eq!(tenant.active_subscriptions(), 0);
+        drop(runtime);
+        std::fs::remove_dir_all(root).expect("remove store");
     }
 
     #[tokio::test]

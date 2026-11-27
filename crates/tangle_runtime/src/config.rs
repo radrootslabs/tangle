@@ -26,6 +26,16 @@ use tangle_protocol::{PublicKeyHex, SubscriptionId};
 use tangle_store_pocket::{PocketQueryConfig, PocketStoreConfig, PocketSyncPolicy};
 
 const MAX_POCKET_QUERY_SCRAPE_WINDOW_SECONDS: u64 = 86_400;
+const DEFAULT_MAX_ACTIVE_TENANTS: usize = 100;
+const DEFAULT_MAX_TENANT_SUBSCRIPTIONS: usize = 10_000;
+
+fn default_max_active_tenants() -> usize {
+    DEFAULT_MAX_ACTIVE_TENANTS
+}
+
+fn default_max_tenant_subscriptions() -> usize {
+    DEFAULT_MAX_TENANT_SUBSCRIPTIONS
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TangleHostRuntimeConfig {
@@ -54,6 +64,13 @@ impl TangleHostRuntimeConfigSet {
             )?)?;
         }
         validate_tenant_config_set(&tenants)?;
+        if tenants.iter().filter(|tenant| !tenant.inactive()).count()
+            > host.limits.max_active_tenants()
+        {
+            return Err(BaseRelayError::invalid(
+                "active tenant count exceeds limits.max_active_tenants",
+            ));
+        }
         Ok(Self { host, tenants })
     }
 
@@ -101,6 +118,7 @@ pub struct TangleHostLimitsConfig {
     max_total_connections: usize,
     max_total_subscriptions: usize,
     tenant_startup_concurrency: usize,
+    max_active_tenants: usize,
 }
 
 impl TangleHostLimitsConfig {
@@ -108,9 +126,11 @@ impl TangleHostLimitsConfig {
         max_total_connections: usize,
         max_total_subscriptions: usize,
         tenant_startup_concurrency: usize,
+        max_active_tenants: usize,
     ) -> Result<Self, BaseRelayError> {
         require_positive("limits.max_total_connections", max_total_connections)?;
         require_positive("limits.max_total_subscriptions", max_total_subscriptions)?;
+        require_positive("limits.max_active_tenants", max_active_tenants)?;
         require_positive(
             "limits.tenant_startup_concurrency",
             tenant_startup_concurrency,
@@ -119,6 +139,7 @@ impl TangleHostLimitsConfig {
             max_total_connections,
             max_total_subscriptions,
             tenant_startup_concurrency,
+            max_active_tenants,
         })
     }
 
@@ -133,11 +154,16 @@ impl TangleHostLimitsConfig {
     pub fn tenant_startup_concurrency(self) -> usize {
         self.tenant_startup_concurrency
     }
+
+    pub fn max_active_tenants(self) -> usize {
+        self.max_active_tenants
+    }
 }
 
 impl Default for TangleHostLimitsConfig {
     fn default() -> Self {
-        Self::new(10_000, 25_000, 4).expect("default host limits are valid")
+        Self::new(10_000, 25_000, 4, DEFAULT_MAX_ACTIVE_TENANTS)
+            .expect("default host limits are valid")
     }
 }
 
@@ -368,6 +394,11 @@ impl TenantRuntimeConfig {
                 "relay_secret": "<redacted>",
                 "relay_self": self.relay_self_pubkey().as_str()
             },
+                "limits": {
+                    "max_subscriptions_per_connection": self.limits().max_subscriptions_per_connection(),
+                    "max_subscriptions_per_tenant": self.limits().max_subscriptions_per_tenant(),
+                    "max_message_length": self.limits().max_message_length()
+                },
             "backup_export": {
                 "backup_enabled": self.backup_export().backup_enabled(),
                 "export_enabled": self.backup_export().export_enabled()
@@ -564,6 +595,7 @@ pub struct BaseRelayRuntimeLimitsConfig {
     max_message_length: usize,
     max_subid_length: usize,
     max_subscriptions_per_connection: usize,
+    max_subscriptions_per_tenant: usize,
     max_filters_per_request: usize,
     max_tag_values_per_filter: usize,
     max_query_complexity: usize,
@@ -582,6 +614,10 @@ impl BaseRelayRuntimeLimitsConfig {
         require_positive(
             "limits.max_subscriptions_per_connection",
             document.max_subscriptions_per_connection,
+        )?;
+        require_positive(
+            "limits.max_subscriptions_per_tenant",
+            document.max_subscriptions_per_tenant,
         )?;
         require_positive(
             "limits.max_filters_per_request",
@@ -619,6 +655,7 @@ impl BaseRelayRuntimeLimitsConfig {
             max_message_length: document.max_message_length,
             max_subid_length: document.max_subid_length,
             max_subscriptions_per_connection: document.max_subscriptions_per_connection,
+            max_subscriptions_per_tenant: document.max_subscriptions_per_tenant,
             max_filters_per_request: document.max_filters_per_request,
             max_tag_values_per_filter: document.max_tag_values_per_filter,
             max_query_complexity: document.max_query_complexity,
@@ -641,6 +678,10 @@ impl BaseRelayRuntimeLimitsConfig {
 
     pub fn max_subscriptions_per_connection(self) -> usize {
         self.max_subscriptions_per_connection
+    }
+
+    pub fn max_subscriptions_per_tenant(self) -> usize {
+        self.max_subscriptions_per_tenant
     }
 
     pub fn max_filters_per_request(self) -> usize {
@@ -716,6 +757,8 @@ struct TangleHostLimitsConfigDocument {
     max_total_connections: usize,
     max_total_subscriptions: usize,
     tenant_startup_concurrency: usize,
+    #[serde(default = "default_max_active_tenants")]
+    max_active_tenants: usize,
 }
 
 impl Default for TangleHostLimitsConfigDocument {
@@ -725,6 +768,7 @@ impl Default for TangleHostLimitsConfigDocument {
             max_total_connections: defaults.max_total_connections(),
             max_total_subscriptions: defaults.max_total_subscriptions(),
             tenant_startup_concurrency: defaults.tenant_startup_concurrency(),
+            max_active_tenants: defaults.max_active_tenants(),
         }
     }
 }
@@ -873,6 +917,8 @@ struct BaseRelayRuntimeLimitsDocument {
     max_message_length: usize,
     max_subid_length: usize,
     max_subscriptions_per_connection: usize,
+    #[serde(default = "default_max_tenant_subscriptions")]
+    max_subscriptions_per_tenant: usize,
     max_filters_per_request: usize,
     max_tag_values_per_filter: usize,
     max_query_complexity: usize,
@@ -990,6 +1036,7 @@ pub fn parse_tangle_host_runtime_config_json(
             document.limits.max_total_connections,
             document.limits.max_total_subscriptions,
             document.limits.tenant_startup_concurrency,
+            document.limits.max_active_tenants,
         )?,
         ops: TangleHostOpsConfig::new(document.ops.enabled, document.ops.expose_tenant_inventory),
         trusted_proxy: TangleTrustedProxyConfig::new(
@@ -1693,6 +1740,27 @@ mod tests {
             .prefixed_message(),
             "invalid: at least one active tenant is required"
         );
+    }
+
+    #[test]
+    fn active_tenant_cap_excludes_inactive_configs() {
+        let mut host: Value =
+            serde_json::from_str(include_str!("../../../config/tangle.host.example.json"))
+                .expect("host fixture");
+        host["limits"]["max_active_tenants"] = json!(1);
+        let host = parse_tangle_host_runtime_config_json(&host.to_string()).expect("host");
+        let first = tenant_from_value(first_tenant_value());
+        TangleHostRuntimeConfigSet::new(
+            host.clone(),
+            vec![first.clone(), inactive_second_tenant()],
+        )
+        .expect("one active tenant");
+        let error = TangleHostRuntimeConfigSet::new(
+            host,
+            vec![first, tenant_from_value(second_tenant_value())],
+        )
+        .expect_err("too many active tenants");
+        assert!(error.message().contains("limits.max_active_tenants"));
     }
 
     fn first_tenant_value() -> Value {

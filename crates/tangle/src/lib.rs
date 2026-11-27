@@ -404,7 +404,8 @@ pub fn inspect_config(config_path: &str, redacted: bool) -> Result<String, Strin
         "limits": {
             "max_total_connections": config.host().limits().max_total_connections(),
             "max_total_subscriptions": config.host().limits().max_total_subscriptions(),
-            "tenant_startup_concurrency": config.host().limits().tenant_startup_concurrency()
+            "tenant_startup_concurrency": config.host().limits().tenant_startup_concurrency(),
+            "max_active_tenants": config.host().limits().max_active_tenants()
         },
         "ops": {
             "enabled": config.host().ops().enabled(),

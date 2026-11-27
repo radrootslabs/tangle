@@ -57,7 +57,8 @@
     "max_event_tags": 200,
     "max_content_length": 65536,
     "broadcast_channel_capacity": 4096,
-    "per_connection_outbound_queue": 256
+    "per_connection_outbound_queue": 256,
+    "max_subscriptions_per_tenant": 10000
   },
   "rate_limits": {
     "auth": {

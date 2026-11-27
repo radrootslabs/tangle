@@ -46,13 +46,22 @@ with a private key unique to the tenant. Use the same authority in `host` and
 [host and tenant schemas](config/schemas/) for editor validation and
 `tangle config validate` to check cross-field and filesystem rules.
 
+The host caps active tenants, connections, and subscriptions. The tenant caps
+aggregate subscriptions, subscriptions per connection, and WebSocket frame and
+message size. The rate limiter reclaims expired buckets during admission and
+rejects new keys at capacity until a bucket expires.
+
 Check readiness and the tenant's NIP-11 document:
 
 ```sh
-curl http://localhost:7070/.well-known/tangle/ready
+curl http://localhost:7000/.well-known/tangle/ready
 
 curl --header 'Accept: application/nostr+json' --header 'Host: relay.radroots.test' http://localhost:7000/
 ```
+
+Operator routes accept loopback connections only. If a proxy connects over
+loopback, exclude `/.well-known/tangle/` from public forwarding. The metrics
+response contains host totals and a `tenant_metrics` object keyed by tenant ID.
 
 ## Protocol support
 

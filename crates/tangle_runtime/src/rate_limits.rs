@@ -2,7 +2,7 @@
 
 use crate::errors::BaseRelayError;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
     net::IpAddr,
     sync::{Arc, Mutex},
 };
@@ -395,14 +395,50 @@ impl TangleRateLimitDecision {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+const MAX_TRACKED_RATE_LIMIT_KEYS: usize = 131_072;
+
+#[derive(Debug, Clone)]
 pub struct TangleRateLimiter {
-    entries: Arc<Mutex<BTreeMap<TangleRateLimitKey, TangleRateLimitEntry>>>,
+    state: Arc<Mutex<RateLimitState>>,
+    max_keys: usize,
+}
+
+#[derive(Debug, Default)]
+struct RateLimitState {
+    entries: BTreeMap<TangleRateLimitKey, TangleRateLimitEntry>,
+    expiry: BTreeSet<(UnixTimestamp, TangleRateLimitKey)>,
+}
+
+impl RateLimitState {
+    fn retain_active(&mut self, now: UnixTimestamp) {
+        while self
+            .expiry
+            .first()
+            .is_some_and(|(reset_at, _)| *reset_at <= now)
+        {
+            if let Some((_, key)) = self.expiry.pop_first() {
+                self.entries.remove(&key);
+            }
+        }
+    }
+}
+
+impl Default for TangleRateLimiter {
+    fn default() -> Self {
+        Self::with_capacity(MAX_TRACKED_RATE_LIMIT_KEYS)
+    }
 }
 
 impl TangleRateLimiter {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn with_capacity(max_keys: usize) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(RateLimitState::default())),
+            max_keys,
+        }
     }
 
     pub fn record(
@@ -411,14 +447,23 @@ impl TangleRateLimiter {
         rule: TangleRateLimitRule,
         now: UnixTimestamp,
     ) -> TangleRateLimitDecision {
-        let mut entries = self
-            .entries
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let entry = entries
-            .entry(key)
-            .and_modify(|entry| entry.reset_if_expired(rule, now))
-            .or_insert_with(|| TangleRateLimitEntry::new(rule, now));
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.retain_active(now);
+        let full = state.entries.len() >= self.max_keys;
+        let RateLimitState { entries, expiry } = &mut *state;
+        let entry = match entries.entry(key) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(_) if full => {
+                return TangleRateLimitDecision::Rejected {
+                    reset_at: expiry.first().map_or(now, |(reset_at, _)| *reset_at),
+                };
+            }
+            Entry::Vacant(entry) => {
+                let value = TangleRateLimitEntry::new(rule, now);
+                expiry.insert((value.reset_at, entry.key().clone()));
+                entry.insert(value)
+            }
+        };
         if entry.hits >= rule.max_hits() {
             return TangleRateLimitDecision::Rejected {
                 reset_at: entry.reset_at,
@@ -432,25 +477,27 @@ impl TangleRateLimiter {
     }
 
     pub fn hits(&self, key: &TangleRateLimitKey) -> u64 {
-        self.entries
+        self.state
             .lock()
             .unwrap_or_else(|error| error.into_inner())
+            .entries
             .get(key)
             .map(|entry| entry.hits)
             .unwrap_or(0)
     }
 
     pub fn retain_active(&self, now: UnixTimestamp) {
-        self.entries
+        self.state
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .retain(|_, entry| now.as_u64() < entry.reset_at.as_u64());
+            .retain_active(now);
     }
 
     pub fn tracked_key_count(&self) -> usize {
-        self.entries
+        self.state
             .lock()
             .unwrap_or_else(|error| error.into_inner())
+            .entries
             .len()
     }
 }
@@ -466,12 +513,6 @@ impl TangleRateLimitEntry {
         Self {
             reset_at: reset_at(rule, now),
             hits: 0,
-        }
-    }
-
-    fn reset_if_expired(&mut self, rule: TangleRateLimitRule, now: UnixTimestamp) {
-        if now.as_u64() >= self.reset_at.as_u64() {
-            *self = Self::new(rule, now);
         }
     }
 }
@@ -614,6 +655,41 @@ mod tests {
 
         limiter.retain_active(UnixTimestamp::from(6));
 
+        assert_eq!(limiter.tracked_key_count(), 1);
+    }
+
+    #[test]
+    fn full_inventory_preserves_existing_buckets_and_reuses_expired_capacity() {
+        let limiter = TangleRateLimiter::with_capacity(1);
+        let rule = TangleRateLimitRule::new(5, 2).expect("rule");
+        let first = TangleRateLimitKey::connection(TangleRateLimitScope::Req, 1);
+        let other = TangleRateLimitKey::connection(TangleRateLimitScope::Req, 2);
+        assert!(
+            limiter
+                .record(first.clone(), rule, UnixTimestamp::from(1))
+                .is_allowed()
+        );
+        assert!(
+            !limiter
+                .record(other.clone(), rule, UnixTimestamp::from(2))
+                .is_allowed()
+        );
+        assert!(
+            limiter
+                .record(first.clone(), rule, UnixTimestamp::from(3))
+                .is_allowed()
+        );
+        assert!(
+            !limiter
+                .record(first.clone(), rule, UnixTimestamp::from(4))
+                .is_allowed()
+        );
+        assert!(
+            limiter
+                .record(other, rule, UnixTimestamp::from(6))
+                .is_allowed()
+        );
+        assert_eq!(limiter.hits(&first), 0);
         assert_eq!(limiter.tracked_key_count(), 1);
     }
 

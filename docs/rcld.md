@@ -206,6 +206,21 @@ standalone functional acceptance, independent conformance, and target capacity.
   tenant NIP-11, AUTH scope and exact zero stored AUTH events with no live AUTH
   delivery. Both schemas accepted the examples and rejected invalid settings.
 
+### TANGLE-04 capacity control evidence
+
+- Active tenant and tenant-wide subscription caps complement the existing
+  host and connection limits. Live subscription requests reserve both scopes
+  before historical queries. Failed admission, replacement, CLOSE and session
+  teardown release the correct reservations. The upgrade sets frame and message
+  bounds from the selected tenant's runtime limits.
+- Rate-limit keys expire on admission and have a fixed inventory cap. A full
+  inventory preserves existing buckets. Host operational HTTP surfaces require
+  a loopback connection. Host totals, tenant-ID-scoped metrics, and the three
+  bounded HLL suppression reasons carry no client-supplied metric labels.
+- Locked all-target workspace check, strict Clippy and format passed. All 461
+  workspace tests passed before the final log redaction, then 292 affected
+  tests passed with that change. Full workload measurement remains TANGLE-09.
+
 ## Handoff step disposition
 
 `Reuse` identifies current code or tests to preserve and requalify.

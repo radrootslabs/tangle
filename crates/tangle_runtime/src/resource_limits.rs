@@ -16,6 +16,7 @@ pub struct RelayResourceLimiter {
 struct RelayResourceLimiterInner {
     max_connections: usize,
     max_subscriptions: usize,
+    subscriptions_exceeded: &'static str,
     active_connections: AtomicUsize,
     active_subscriptions: AtomicUsize,
     connections_drained: Notify,
@@ -23,10 +24,31 @@ struct RelayResourceLimiterInner {
 
 impl RelayResourceLimiter {
     pub fn new(max_connections: usize, max_subscriptions: usize) -> Self {
+        Self::with_limits(
+            max_connections,
+            max_subscriptions,
+            "host total subscription limit exceeded",
+        )
+    }
+
+    pub(crate) fn for_tenant(max_subscriptions: usize) -> Self {
+        Self::with_limits(
+            0,
+            max_subscriptions,
+            "tenant total subscription limit exceeded",
+        )
+    }
+
+    fn with_limits(
+        max_connections: usize,
+        max_subscriptions: usize,
+        subscriptions_exceeded: &'static str,
+    ) -> Self {
         Self {
             inner: Arc::new(RelayResourceLimiterInner {
                 max_connections,
                 max_subscriptions,
+                subscriptions_exceeded,
                 active_connections: AtomicUsize::new(0),
                 active_subscriptions: AtomicUsize::new(0),
                 connections_drained: Notify::new(),
@@ -60,7 +82,7 @@ impl RelayResourceLimiter {
             &self.inner.active_subscriptions,
             count,
             self.inner.max_subscriptions,
-            "host total subscription limit exceeded",
+            self.inner.subscriptions_exceeded,
         )?;
         Ok(RelaySubscriptionPermit {
             resources: self.inner.clone(),

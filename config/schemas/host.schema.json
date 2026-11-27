@@ -27,6 +27,11 @@
         "tenant_startup_concurrency": {
           "type": "integer",
           "minimum": 1
+        },
+        "max_active_tenants": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 100
         }
       },
       "required": [

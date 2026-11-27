@@ -266,6 +266,11 @@
         "per_connection_outbound_queue": {
           "type": "integer",
           "minimum": 1
+        },
+        "max_subscriptions_per_tenant": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 10000
         }
       },
       "required": [

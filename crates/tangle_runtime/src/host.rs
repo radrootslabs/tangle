@@ -272,6 +272,12 @@ impl TangleHostMetricsSnapshot {
         self.inactive_tenants
     }
 
+    pub fn failed_tenants(&self) -> usize {
+        self.configured_tenants
+            .saturating_sub(self.active_tenants)
+            .saturating_sub(self.inactive_tenants)
+    }
+
     pub fn active_connections(&self) -> usize {
         self.active_connections
     }
@@ -434,11 +440,22 @@ impl TenantRegistry {
 pub struct TenantRuntimeEntry {
     config: TenantRuntimeConfig,
     runtime: RelayRuntimeHandle,
+    subscription_limits: RelayResourceLimiter,
 }
 
 impl TenantRuntimeEntry {
     pub fn new(config: TenantRuntimeConfig, runtime: RelayRuntimeHandle) -> Self {
-        Self { config, runtime }
+        let subscription_limits =
+            RelayResourceLimiter::for_tenant(config.limits().max_subscriptions_per_tenant());
+        Self {
+            config,
+            runtime,
+            subscription_limits,
+        }
+    }
+
+    pub(crate) fn subscription_limits(&self) -> &RelayResourceLimiter {
+        &self.subscription_limits
     }
 
     pub fn config(&self) -> &TenantRuntimeConfig {

@@ -174,6 +174,7 @@ pub(crate) struct BaseRelayCountReport {
     message: RelayMessage,
     group_read_denied: bool,
     query_metrics: BaseRelayQueryMetrics,
+    hll_suppression: Option<CountHllSuppression>,
 }
 
 impl BaseRelayCountReport {
@@ -181,11 +182,13 @@ impl BaseRelayCountReport {
         message: RelayMessage,
         group_read_denied: bool,
         query_metrics: BaseRelayQueryMetrics,
+        hll_suppression: Option<CountHllSuppression>,
     ) -> Self {
         Self {
             message,
             group_read_denied,
             query_metrics,
+            hll_suppression,
         }
     }
 
@@ -199,6 +202,10 @@ impl BaseRelayCountReport {
 
     pub(crate) fn into_message(self) -> RelayMessage {
         self.message
+    }
+
+    pub(crate) fn hll_suppression(&self) -> Option<CountHllSuppression> {
+        self.hll_suppression
     }
 }
 
@@ -287,6 +294,7 @@ struct BaseRelayCountEventsReport {
     hll: Option<String>,
     group_read_denied: bool,
     query_metrics: BaseRelayQueryMetrics,
+    hll_suppression: Option<CountHllSuppression>,
 }
 
 impl BaseRelayCountEventsReport {
@@ -295,12 +303,14 @@ impl BaseRelayCountEventsReport {
         hll: Option<String>,
         group_read_denied: bool,
         query_metrics: BaseRelayQueryMetrics,
+        hll_suppression: Option<CountHllSuppression>,
     ) -> Self {
         Self {
             count,
             hll,
             group_read_denied,
             query_metrics,
+            hll_suppression,
         }
     }
 }
@@ -308,7 +318,14 @@ impl BaseRelayCountEventsReport {
 struct BaseRelayCountHll {
     offset: Option<usize>,
     hll: Option<PocketHll8>,
-    suppressed: bool,
+    suppression: Option<CountHllSuppression>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CountHllSuppression {
+    IneligibleFilter,
+    GroupVisibility,
+    RedactedEvents,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -337,13 +354,15 @@ impl BaseRelayCountHll {
         Ok(Self {
             offset,
             hll: offset.map(|_| PocketHll8::new()),
-            suppressed: false,
+            suppression: offset
+                .is_none()
+                .then_some(CountHllSuppression::IneligibleFilter),
         })
     }
 
-    fn suppress(&mut self) {
+    fn suppress(&mut self, reason: CountHllSuppression) {
         if self.offset.is_some() {
-            self.suppressed = true;
+            self.suppression.get_or_insert(reason);
         }
     }
 
@@ -361,7 +380,7 @@ impl BaseRelayCountHll {
         if BaseRelay::count_hll_filter_target_policy(groups, filter)
             == BaseRelayCountHllTargetPolicy::Suppress
         {
-            self.suppress();
+            self.suppress(CountHllSuppression::GroupVisibility);
         }
     }
 
@@ -374,7 +393,7 @@ impl BaseRelayCountHll {
             return Ok(());
         };
         if BaseRelay::event_suppresses_count_hll(groups, event)? {
-            self.suppressed = true;
+            self.suppress(CountHllSuppression::GroupVisibility);
             return Ok(());
         }
         if let Some(hll) = &mut self.hll {
@@ -385,7 +404,8 @@ impl BaseRelayCountHll {
     }
 
     fn into_hex(self) -> Option<String> {
-        (!self.suppressed)
+        self.suppression
+            .is_none()
             .then(|| self.hll.map(|value| value.to_hex_string()))
             .flatten()
     }
@@ -1549,6 +1569,7 @@ impl BaseRelay {
                 message,
                 false,
                 BaseRelayQueryMetrics::default(),
+                None,
             ));
         }
         let report =
@@ -1561,6 +1582,7 @@ impl BaseRelay {
             },
             report.group_read_denied,
             report.query_metrics,
+            report.hll_suppression,
         ))
     }
 
@@ -1673,7 +1695,7 @@ impl BaseRelay {
             )?;
             group_read_denied |= report.group_read_denied;
             if report.group_read_denied {
-                hll.suppress();
+                hll.suppress(CountHllSuppression::RedactedEvents);
             }
             query_metrics = query_metrics.add(report.query_metrics);
             for event in report.events {
@@ -1684,12 +1706,13 @@ impl BaseRelay {
         }
         let count = u64::try_from(seen.len())
             .map_err(|_| BaseRelayError::error("visible event count overflow"))?;
-        let hll = hll.into_hex();
+        let suppression = hll.suppression;
         Ok(BaseRelayCountEventsReport::new(
             count,
-            hll,
+            hll.into_hex(),
             group_read_denied,
             query_metrics,
+            suppression,
         ))
     }
 
@@ -5018,7 +5041,7 @@ mod tests {
         BaseRelayCountHll {
             offset: Some(0),
             hll: Some(PocketHll8::new()),
-            suppressed: false,
+            suppression: None,
         }
     }
 

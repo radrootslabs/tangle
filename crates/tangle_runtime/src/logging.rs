@@ -11,7 +11,7 @@ use tangle_groups::{
     KIND_GROUP_JOIN_REQUEST, KIND_GROUP_LEAVE_REQUEST, KIND_GROUP_MEMBERS, KIND_GROUP_METADATA,
     KIND_GROUP_PUT_USER, KIND_GROUP_REMOVE_USER,
 };
-use tangle_protocol::{EventId, SubscriptionId, UnixTimestamp};
+use tangle_protocol::UnixTimestamp;
 use tracing_subscriber::EnvFilter;
 
 pub const TANGLE_LOG_REDACTED: &str = "<redacted>";
@@ -208,11 +208,10 @@ pub fn log_websocket_session_closed(
     );
 }
 
-pub fn log_subscription_opened(connection_id: u64, subscription_id: &SubscriptionId) {
-    tracing::info!(
+pub fn log_subscription_opened(connection_id: u64) {
+    tracing::debug!(
         event = "subscription_opened",
         connection_id,
-        subscription_id = subscription_id.as_str(),
         "tangle subscription opened"
     );
 }
@@ -231,10 +230,9 @@ pub fn log_rate_limit_rejected(
     );
 }
 
-pub fn log_event_stored(event_id: &EventId, stored_offsets: usize, total_stored_offsets: u64) {
+pub fn log_event_stored(stored_offsets: usize, total_stored_offsets: u64) {
     tracing::info!(
         event = "event_stored",
-        event_id = event_id.as_str(),
         stored_offsets,
         total_stored_offsets,
         "tangle event stored"
