@@ -360,10 +360,19 @@ fn wait_for_http_ok(address: SocketAddr, path: &str, accept: Option<&str>) -> St
 }
 
 fn http_get(address: SocketAddr, path: &str, accept: Option<&str>) -> std::io::Result<String> {
+    http_get_for_host(address, "relay.radroots.test", path, accept)
+}
+
+fn http_get_for_host(
+    address: SocketAddr,
+    host: &str,
+    path: &str,
+    accept: Option<&str>,
+) -> std::io::Result<String> {
     let mut stream = TcpStream::connect_timeout(&address, Duration::from_millis(200))?;
     stream.set_read_timeout(Some(Duration::from_millis(500)))?;
     stream.set_write_timeout(Some(Duration::from_millis(500)))?;
-    let mut request = format!("GET {path} HTTP/1.1\r\nHost: relay.radroots.test\r\n");
+    let mut request = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n");
     if let Some(accept) = accept {
         request.push_str("Accept: ");
         request.push_str(accept);

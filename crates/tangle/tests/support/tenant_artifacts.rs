@@ -1,4 +1,6 @@
-use super::{TangleChild, reserve_loopback_addr, response_body, wait_for_http_ok};
+use super::{
+    TangleChild, http_get_for_host, reserve_loopback_addr, response_body, wait_for_http_ok,
+};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -25,6 +27,60 @@ const ALPHA: &str = "relay.radroots.test";
 const BETA: &str = "beta.relay.radroots.test";
 const NOTE_COUNT: u64 = 130;
 type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+
+#[tokio::test]
+async fn serving_binary_validates_config_and_refuses_unknown_and_inactive_hosts() {
+    let root = TestRoot::new();
+    let address = reserve_loopback_addr();
+    let config = write_config(&root.0, address, "alpha-store");
+    let beta_config = root.0.join("tenants/beta.json");
+    let mut beta: Value =
+        serde_json::from_slice(&fs::read(&beta_config).expect("tenant")).expect("tenant JSON");
+    beta["inactive"] = json!(true);
+    fs::write(beta_config, beta.to_string()).expect("inactive tenant");
+
+    let validate = |config: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_tangle"))
+            .args(["config", "validate", "--config"])
+            .arg(config)
+            .output()
+            .expect("validate config")
+    };
+    let legacy = root.0.join("legacy.json");
+    fs::write(&legacy, br#"{"server":{"listen_addr":"127.0.0.1:0"}}"#).expect("legacy config");
+    assert_rejected(
+        validate(&legacy),
+        "legacy single-relay config is not supported",
+    );
+    let validation = validate(&config);
+    assert!(
+        validation.status.success(),
+        "{}",
+        String::from_utf8_lossy(&validation.stderr)
+    );
+    assert!(!root.0.join("alpha-store").exists());
+    assert!(!root.0.join("beta-store").exists());
+
+    let host = TangleChild::spawn(&config);
+    wait_for_http_ok(address, "/.well-known/tangle/ready", None);
+    for authority in [BETA, "unknown.relay.radroots.test"] {
+        let response = http_get_for_host(address, authority, "/", Some("application/nostr+json"))
+            .expect("NIP-11 response");
+        assert!(response.starts_with("HTTP/1.1 404 "), "{response}");
+        let error = open_socket(address, authority)
+            .await
+            .expect_err("unknown tenant upgrade");
+        assert!(
+            matches!(error, tokio_tungstenite::tungstenite::Error::Http(response) if response.status().as_u16() == 404)
+        );
+    }
+    let mut alpha = connect(address, ALPHA).await;
+    assert_eq!(receive(&mut alpha).await[0], "AUTH");
+    drop(alpha);
+    stop(host);
+    assert!(root.0.join("alpha-store").is_dir());
+    assert!(!root.0.join("beta-store").exists());
+}
 
 #[tokio::test]
 async fn tenant_artifacts_round_trip_preserves_exact_events_and_serves_restored_group_state() {
@@ -174,6 +230,13 @@ fn write_config(root: &Path, address: SocketAddr, alpha_store: &str) -> PathBuf 
 }
 
 async fn connect(address: SocketAddr, host: &str) -> Socket {
+    open_socket(address, host).await.expect("WebSocket")
+}
+
+async fn open_socket(
+    address: SocketAddr,
+    host: &str,
+) -> Result<Socket, tokio_tungstenite::tungstenite::Error> {
     let mut request = format!("ws://{address}/")
         .into_client_request()
         .expect("request");
@@ -183,11 +246,10 @@ async fn connect(address: SocketAddr, host: &str) -> Socket {
     request
         .headers_mut()
         .insert("Sec-WebSocket-Protocol", HeaderValue::from_static("nostr"));
-    let (socket, _) = timeout(Duration::from_secs(5), connect_async(request))
+    timeout(Duration::from_secs(5), connect_async(request))
         .await
         .expect("WebSocket deadline")
-        .expect("WebSocket");
-    socket
+        .map(|(socket, _)| socket)
 }
 
 async fn authenticate_owner(socket: &mut Socket) {
