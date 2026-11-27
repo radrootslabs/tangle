@@ -2,27 +2,35 @@
 
 use crate::{
     TANGLE_RELAY_VERSION,
-    config::TenantRuntimeConfig,
+    artifact::{
+        ArtifactStage, canonical_artifact_path, create_private_file, require_absent, sync_directory,
+    },
+    config::{TangleHostRuntimeConfigSet, TenantRuntimeConfig},
     load_tangle_host_runtime_config,
-    store_authority::{STORE_LOCK, TenantStoreAuthority},
+    pocket_event_validation::verify_pocket_event_signature,
+    runtime::RelayRuntime,
+    store_authority::{
+        PERSISTENT_POCKET_FILES, STORE_IDENTITY, STORE_SCAN_PAGE_EVENTS, TenantStoreAuthority,
+        check_regular_file,
+    },
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    io::Read,
+    io::{Read, Write},
     path::{Component, Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
-use tangle_store_pocket::{PocketStoreConfig, PocketStoreHandle};
 
 pub const TANGLE_SPEC_VERSION: &str = "tangle_v1_mvp";
-const BACKUP_SCHEMA: &str = "tangle.tenant.backup.v1";
+const BACKUP_SCHEMA: &str = "tangle.tenant.backup.v2";
 const CHECKSUM_SCHEMA: &str = "tangle.tenant.checksums.v1";
 const POCKET_STORE_DIR: &str = "pocket_store";
 const REDACTED_TENANT_CONFIG: &str = "tenant_config.redacted.json";
 const BACKUP_MANIFEST: &str = "backup_manifest.json";
 const CHECKSUM_MANIFEST: &str = "checksums.json";
+const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TenantBackupRequest<'a> {
@@ -58,6 +66,7 @@ pub struct TenantRestoreReport {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ChecksumManifest {
     schema: String,
     algorithm: String,
@@ -65,6 +74,7 @@ pub(crate) struct ChecksumManifest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ChecksumFile {
     path: String,
     sha256: String,
@@ -72,6 +82,7 @@ pub(crate) struct ChecksumFile {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TenantBackupManifest {
     schema: String,
     tangle_version: String,
@@ -87,6 +98,7 @@ struct TenantBackupManifest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct TenantManifestSource {
     tenant_id: String,
     tenant_schema: String,
@@ -96,6 +108,7 @@ pub(crate) struct TenantManifestSource {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TenantStoreManifest {
     source_data_directory: String,
     snapshot_path: String,
@@ -105,36 +118,41 @@ pub fn backup_tenant(request: TenantBackupRequest<'_>) -> Result<TenantBackupRep
     if request.include_secrets {
         return Err("including tenant secrets in backups is unsupported".to_owned());
     }
-    let tenant = load_selected_tenant_config(request.config_path, request.tenant_id)?;
+    let offline = OfflineTenant::load(request.config_path, request.tenant_id)?;
+    let tenant = offline.tenant();
     if !tenant.backup_export().backup_enabled() {
         return Err(format!(
             "tenant backup is disabled for {}",
-            tenant.tenant_id().as_str()
+            tenant.tenant_id()
         ));
     }
+    let output = offline.checked_path(Path::new(request.output), false)?;
+    require_absent(&output, "backup output")?;
     let _authority =
-        TenantStoreAuthority::for_offline(&tenant).map_err(|error| error.to_string())?;
-    let output = PathBuf::from(request.output);
-    prepare_empty_directory(&output, "backup output")?;
-    let snapshot_path = output.join(POCKET_STORE_DIR);
-    copy_directory(tenant.pocket_config().data_directory(), &snapshot_path)?;
-    let redacted_path = output.join(REDACTED_TENANT_CONFIG);
-    write_json_file(&redacted_path, &tenant.redacted_summary())?;
+        TenantStoreAuthority::for_offline(tenant).map_err(|error| error.to_string())?;
+    let stage = ArtifactStage::create(&output)?;
+    copy_store_files(
+        tenant.pocket_config().data_directory(),
+        &stage.path().join(POCKET_STORE_DIR),
+    )?;
+    write_json_file(
+        &stage.path().join(REDACTED_TENANT_CONFIG),
+        &tenant.redacted_summary(),
+    )?;
     let checksums = ChecksumManifest {
         schema: CHECKSUM_SCHEMA.to_owned(),
         algorithm: "sha256".to_owned(),
-        files: collect_checksums(&output)?,
+        files: collect_checksums(stage.path())?,
     };
-    let checksum_path = output.join(CHECKSUM_MANIFEST);
+    let checksum_path = stage.path().join(CHECKSUM_MANIFEST);
     write_json_file(&checksum_path, &checksums)?;
     let (checksum_manifest_sha256, _) = file_sha256_hex(&checksum_path)?;
-    let source = tenant_manifest_source(&tenant);
     let manifest = TenantBackupManifest {
         schema: BACKUP_SCHEMA.to_owned(),
         tangle_version: TANGLE_RELAY_VERSION.to_owned(),
         tangle_spec_version: TANGLE_SPEC_VERSION.to_owned(),
         created_at: now_unix_seconds()?,
-        source,
+        source: tenant_manifest_source(tenant),
         store: TenantStoreManifest {
             source_data_directory: tenant
                 .pocket_config()
@@ -149,77 +167,142 @@ pub fn backup_tenant(request: TenantBackupRequest<'_>) -> Result<TenantBackupRep
         checksum_file_count: checksums.files.len(),
         includes_secrets: false,
     };
-    let manifest_path = output.join(BACKUP_MANIFEST);
-    write_json_file(&manifest_path, &manifest)?;
+    write_json_file(&stage.path().join(BACKUP_MANIFEST), &manifest)?;
+    verify_backup(stage.path(), tenant)?;
+    stage.publish_directory(&output)?;
     Ok(TenantBackupReport {
         tenant_id: tenant.tenant_id().as_str().to_owned(),
         output_path: output.display().to_string(),
-        manifest_path: manifest_path.display().to_string(),
-        checksum_manifest_path: checksum_path.display().to_string(),
+        manifest_path: output.join(BACKUP_MANIFEST).display().to_string(),
+        checksum_manifest_path: output.join(CHECKSUM_MANIFEST).display().to_string(),
         checksum_file_count: checksums.files.len(),
     })
 }
 
 pub fn restore_tenant(request: TenantRestoreRequest<'_>) -> Result<TenantRestoreReport, String> {
-    let tenant = load_selected_tenant_config(request.config_path, request.tenant_id)?;
+    let offline = OfflineTenant::load(request.config_path, request.tenant_id)?;
+    let tenant = offline.tenant();
     if !tenant.backup_export().backup_enabled() {
         return Err(format!(
             "tenant backup is disabled for {}",
-            tenant.tenant_id().as_str()
+            tenant.tenant_id()
         ));
     }
-    let input = PathBuf::from(request.input);
-    let manifest = read_backup_manifest(&input.join(BACKUP_MANIFEST))?;
-    if manifest.schema != BACKUP_SCHEMA {
-        return Err(format!("unsupported backup schema: {}", manifest.schema));
+    let input = offline.checked_path(Path::new(request.input), false)?;
+    let target = offline.checked_path(Path::new(request.target_data_dir), true)?;
+    require_absent(&target, "restore target data directory")?;
+    if input.starts_with(&target) || target.starts_with(&input) {
+        return Err("backup input and restore target must be disjoint".to_owned());
     }
-    if manifest.source.tenant_id != tenant.tenant_id().as_str() {
-        return Err(format!(
-            "backup tenant {} does not match requested tenant {}",
-            manifest.source.tenant_id,
-            tenant.tenant_id().as_str()
-        ));
+    let checksums = verify_backup(&input, tenant)?;
+    let stage = ArtifactStage::create(&target)?;
+    copy_store_files(&input.join(POCKET_STORE_DIR), stage.path())?;
+    for relative in store_files() {
+        let manifest_path = format!("{POCKET_STORE_DIR}/{relative}");
+        let entry = checksums
+            .files
+            .iter()
+            .find(|file| file.path == manifest_path)
+            .ok_or_else(|| format!("backup is missing {manifest_path}"))?;
+        let (digest, size) = file_sha256_hex(&stage.path().join(relative))?;
+        if digest != entry.sha256 || size != entry.size_bytes {
+            return Err(format!(
+                "backup payload changed while restoring {manifest_path}"
+            ));
+        }
     }
-    let checksum_path = input.join(&manifest.checksum_manifest_path);
-    let (actual_checksum_manifest_sha256, _) = file_sha256_hex(&checksum_path)?;
-    if actual_checksum_manifest_sha256 != manifest.checksum_manifest_sha256 {
-        return Err("backup checksum manifest digest mismatch".to_owned());
-    }
-    let checksum_manifest = read_checksum_manifest(&checksum_path)?;
-    verify_checksums(&input, &checksum_manifest.files)?;
-    let target = PathBuf::from(request.target_data_dir);
-    prepare_empty_directory(&target, "restore target data directory")?;
-    copy_directory(&input.join(&manifest.store.snapshot_path), &target)?;
-    let restored_config = PocketStoreConfig::new(&target, tenant.pocket_config().sync_policy())
+    let mut restored = tenant.clone();
+    restored
+        .set_store_path(stage.path().to_path_buf())
         .map_err(|error| error.to_string())?;
-    let restored = PocketStoreHandle::open(&restored_config).map_err(|error| error.to_string())?;
-    let restored_file_count = collect_files(&target)?.len();
-    restored.scan_events().map_err(|error| error.to_string())?;
+    let config = restored.to_base_relay_runtime_config(
+        offline.configs.host().listen_addr(),
+        offline.configs.host().tracing().clone(),
+    );
+    let _authority =
+        TenantStoreAuthority::for_offline(&restored).map_err(|error| error.to_string())?;
+    let mut runtime = RelayRuntime::open(config).map_err(|error| error.to_string())?;
+    {
+        let store = runtime.relay().store_handle();
+        let mut offset = None;
+        loop {
+            let events = store
+                .scan_events_page(offset, STORE_SCAN_PAGE_EVENTS)
+                .map_err(|error| error.to_string())?;
+            if events.is_empty() {
+                break;
+            }
+            for stored in events {
+                verify_pocket_event_signature(stored.event()).map_err(|error| error.to_string())?;
+                offset = Some(stored.store_offset());
+            }
+        }
+    }
+    runtime.shutdown().map_err(|error| error.to_string())?;
+    drop(runtime);
+    sync_directory(&stage.path().join("lmdb"))?;
+    stage.publish_directory(&target)?;
     Ok(TenantRestoreReport {
         tenant_id: tenant.tenant_id().as_str().to_owned(),
         input_path: input.display().to_string(),
         target_data_dir: target.display().to_string(),
-        restored_file_count,
+        restored_file_count: store_files().count(),
     })
+}
+
+pub(crate) struct OfflineTenant {
+    configs: TangleHostRuntimeConfigSet,
+    index: usize,
+}
+
+impl OfflineTenant {
+    pub(crate) fn load(config_path: &str, tenant_id: &str) -> Result<Self, String> {
+        let configs =
+            load_tangle_host_runtime_config(config_path).map_err(|error| error.to_string())?;
+        let index = configs
+            .tenants()
+            .iter()
+            .position(|tenant| tenant.tenant_id().as_str() == tenant_id)
+            .ok_or_else(|| format!("tenant not found: {tenant_id}"))?;
+        if configs.tenants()[index].inactive() {
+            return Err(format!("tenant is inactive: {tenant_id}"));
+        }
+        Ok(Self { configs, index })
+    }
+
+    pub(crate) fn tenant(&self) -> &TenantRuntimeConfig {
+        &self.configs.tenants()[self.index]
+    }
+
+    pub(crate) fn checked_path(
+        &self,
+        path: &Path,
+        restore_selected: bool,
+    ) -> Result<PathBuf, String> {
+        let path = canonical_artifact_path(path)?;
+        for (index, tenant) in self.configs.tenants().iter().enumerate() {
+            let store = tenant.pocket_config().data_directory();
+            if restore_selected && index == self.index && store == path {
+                continue;
+            }
+            if path.starts_with(store) || store.starts_with(&path) {
+                return Err(format!(
+                    "artifact path overlaps configured tenant store {}",
+                    tenant.tenant_id()
+                ));
+            }
+        }
+        Ok(path)
+    }
 }
 
 pub(crate) fn load_selected_tenant_config(
     config_path: &str,
     tenant_id: &str,
 ) -> Result<TenantRuntimeConfig, String> {
-    let config = load_tangle_host_runtime_config(config_path).map_err(|error| error.to_string())?;
-    config
-        .tenants()
-        .iter()
-        .find(|tenant| tenant.tenant_id().as_str() == tenant_id)
-        .ok_or_else(|| format!("tenant not found: {tenant_id}"))
-        .and_then(|tenant| {
-            if tenant.inactive() {
-                Err(format!("tenant is inactive: {tenant_id}"))
-            } else {
-                Ok(tenant.clone())
-            }
-        })
+    Ok(OfflineTenant::load(config_path, tenant_id)?
+        .tenant()
+        .clone())
 }
 
 pub(crate) fn tenant_manifest_source(tenant: &TenantRuntimeConfig) -> TenantManifestSource {
@@ -236,14 +319,11 @@ pub(crate) fn write_json_file<T>(path: &Path, value: &T) -> Result<(), String>
 where
     T: Serialize,
 {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)
-            .map_err(|error| format!("failed to create {}: {error}", parent.display()))?;
-    }
     let raw = serde_json::to_vec_pretty(value).map_err(|error| error.to_string())?;
-    fs::write(path, raw).map_err(|error| format!("failed to write {}: {error}", path.display()))
+    let mut file = create_private_file(path)?;
+    file.write_all(&raw)
+        .and_then(|()| file.sync_all())
+        .map_err(|error| format!("failed to write {}: {error}", path.display()))
 }
 
 pub(crate) fn file_sha256_hex(path: &Path) -> Result<(String, u64), String> {
@@ -291,70 +371,100 @@ pub(crate) fn lower_hex(bytes: &[u8]) -> String {
     output
 }
 
-fn prepare_empty_directory(path: &Path, label: &str) -> Result<(), String> {
-    if path.exists() {
-        if !path.is_dir() {
-            return Err(format!("{label} is not a directory: {}", path.display()));
-        }
-        if fs::read_dir(path)
-            .map_err(|error| format!("failed to read {}: {error}", path.display()))?
-            .next()
-            .transpose()
-            .map_err(|error| format!("failed to read {}: {error}", path.display()))?
-            .is_some()
-        {
-            return Err(format!("{label} must be empty: {}", path.display()));
-        }
-    }
-    fs::create_dir_all(path)
-        .map_err(|error| format!("failed to create {}: {error}", path.display()))
+fn store_files() -> impl Iterator<Item = &'static str> {
+    PERSISTENT_POCKET_FILES.into_iter().chain([STORE_IDENTITY])
 }
 
-fn copy_directory(source: &Path, target: &Path) -> Result<(), String> {
-    if !source.is_dir() {
+fn copy_store_files(source: &Path, target: &Path) -> Result<(), String> {
+    let source_indexes = source.join("lmdb");
+    if !fs::symlink_metadata(&source_indexes).is_ok_and(|metadata| metadata.is_dir()) {
         return Err(format!(
-            "source directory does not exist: {}",
-            source.display()
+            "unsafe or missing Pocket indexes: {}",
+            source_indexes.display()
         ));
     }
-    fs::create_dir_all(target)
-        .map_err(|error| format!("failed to create {}: {error}", target.display()))?;
-    let mut entries = fs::read_dir(source)
-        .map_err(|error| format!("failed to read {}: {error}", source.display()))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| format!("failed to read {}: {error}", source.display()))?;
-    entries.sort_by_key(|entry| entry.path());
-    for entry in entries {
-        if entry.file_name() == STORE_LOCK {
-            continue;
-        }
-        let source_path = entry.path();
-        let target_path = target.join(entry.file_name());
-        let metadata = fs::symlink_metadata(&source_path)
-            .map_err(|error| format!("failed to stat {}: {error}", source_path.display()))?;
-        let file_type = metadata.file_type();
-        if file_type.is_symlink() {
-            return Err(format!(
-                "symlink is not supported in backup bundles: {}",
-                source_path.display()
-            ));
-        }
-        if file_type.is_dir() {
-            copy_directory(&source_path, &target_path)?;
-        } else if file_type.is_file() {
-            fs::copy(&source_path, &target_path).map_err(|error| {
-                format!(
-                    "failed to copy {} to {}: {error}",
-                    source_path.display(),
-                    target_path.display()
-                )
-            })?;
-        } else {
-            return Err(format!(
-                "special file is not supported in backup bundles: {}",
-                source_path.display()
-            ));
-        }
+    fs::create_dir_all(target.join("lmdb")).map_err(|error| error.to_string())?;
+    for relative in store_files() {
+        let input = source.join(relative);
+        let output = target.join(relative);
+        require_regular_file(&input)?;
+        fs::copy(&input, &output)
+            .map_err(|error| format!("failed to copy {}: {error}", input.display()))?;
+        fs::File::open(&output)
+            .and_then(|file| file.sync_all())
+            .map_err(|error| format!("failed to sync {}: {error}", output.display()))?;
+    }
+    sync_directory(&target.join("lmdb"))?;
+    sync_directory(target)
+}
+
+fn require_regular_file(path: &Path) -> Result<(), String> {
+    check_regular_file(path)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("required backup file is missing: {}", path.display()))?;
+    Ok(())
+}
+
+fn verify_backup(input: &Path, tenant: &TenantRuntimeConfig) -> Result<ChecksumManifest, String> {
+    if !fs::symlink_metadata(input).is_ok_and(|metadata| metadata.is_dir()) {
+        return Err("backup path must be a real directory".to_owned());
+    }
+    let manifest_path = input.join(BACKUP_MANIFEST);
+    require_bounded_manifest(&manifest_path)?;
+    let manifest = read_backup_manifest(&manifest_path)?;
+    if manifest.schema != BACKUP_SCHEMA
+        || manifest.tangle_spec_version != TANGLE_SPEC_VERSION
+        || manifest.tangle_version.is_empty()
+    {
+        return Err("unsupported backup version".to_owned());
+    }
+    if manifest.source != tenant_manifest_source(tenant) {
+        return Err("backup tenant identity does not match the requested tenant".to_owned());
+    }
+    if manifest.includes_secrets
+        || manifest.store.snapshot_path != POCKET_STORE_DIR
+        || manifest.checksum_manifest_path != CHECKSUM_MANIFEST
+        || manifest.redacted_tenant_config_path != REDACTED_TENANT_CONFIG
+    {
+        return Err("backup manifest must use the canonical secret-free bundle layout".to_owned());
+    }
+    let checksum_path = input.join(CHECKSUM_MANIFEST);
+    require_bounded_manifest(&checksum_path)?;
+    let (digest, _) = file_sha256_hex(&checksum_path)?;
+    if digest != manifest.checksum_manifest_sha256 {
+        return Err("backup checksum manifest digest mismatch".to_owned());
+    }
+    let expected = read_checksum_manifest(&checksum_path)?;
+    let mut names = store_files()
+        .map(|path| format!("{POCKET_STORE_DIR}/{path}"))
+        .collect::<Vec<_>>();
+    names.push(REDACTED_TENANT_CONFIG.to_owned());
+    names.sort();
+    let mut checksums = expected.files.iter().collect::<Vec<_>>();
+    checksums.sort_by_key(|file| &file.path);
+    if manifest.checksum_file_count != names.len()
+        || checksums.iter().map(|file| &file.path).ne(&names)
+    {
+        return Err(
+            "backup checksum manifest membership does not match the canonical payload".to_owned(),
+        );
+    }
+    let actual = collect_checksums(input)?;
+    if actual.iter().ne(checksums) {
+        return Err("backup checksum mismatch or unexpected payload".to_owned());
+    }
+    Ok(expected)
+}
+
+fn require_bounded_manifest(path: &Path) -> Result<(), String> {
+    let metadata = check_regular_file(path)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("required manifest is missing: {}", path.display()))?;
+    if metadata.len() > MAX_MANIFEST_BYTES {
+        return Err(format!(
+            "manifest exceeds its size limit: {}",
+            path.display()
+        ));
     }
     Ok(())
 }
@@ -378,9 +488,6 @@ fn collect_checksums(root: &Path) -> Result<Vec<ChecksumFile>, String> {
 }
 
 fn collect_files_into(root: &Path, path: &Path, files: &mut Vec<PathBuf>) -> Result<(), String> {
-    if !path.exists() {
-        return Ok(());
-    }
     let metadata = fs::symlink_metadata(path)
         .map_err(|error| format!("failed to stat {}: {error}", path.display()))?;
     let file_type = metadata.file_type();
@@ -391,6 +498,7 @@ fn collect_files_into(root: &Path, path: &Path, files: &mut Vec<PathBuf>) -> Res
         ));
     }
     if file_type.is_file() {
+        require_regular_file(path)?;
         files.push(path.to_path_buf());
         return Ok(());
     }
@@ -458,17 +566,6 @@ fn read_checksum_manifest(path: &Path) -> Result<ChecksumManifest, String> {
     Ok(manifest)
 }
 
-fn verify_checksums(root: &Path, files: &[ChecksumFile]) -> Result<(), String> {
-    for expected in files {
-        let path = root.join(&expected.path);
-        let (sha256, size_bytes) = file_sha256_hex(&path)?;
-        if sha256 != expected.sha256 || size_bytes != expected.size_bytes {
-            return Err(format!("backup checksum mismatch for {}", expected.path));
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::{TenantBackupRequest, TenantRestoreRequest, backup_tenant, restore_tenant};
@@ -497,7 +594,7 @@ mod tests {
 
         assert_eq!(report.tenant_id, "alpha");
         let manifest = read_json(&fixture.backup_dir.join(BACKUP_MANIFEST));
-        assert_eq!(manifest["schema"], "tangle.tenant.backup.v1");
+        assert_eq!(manifest["schema"], "tangle.tenant.backup.v2");
         assert_eq!(manifest["source"]["tenant_id"], "alpha");
         assert_eq!(manifest["includes_secrets"], false);
         assert!(manifest["checksum_file_count"].as_u64().expect("count") >= 3);
@@ -598,7 +695,7 @@ mod tests {
         })
         .expect_err("dirty target");
 
-        assert!(dirty_error.contains("restore target data directory must be empty"));
+        assert!(dirty_error.contains("restore target data directory already exists"));
         std::fs::remove_dir_all(&fixture.restore_dir).expect("clean target");
         std::fs::write(
             fixture.backup_dir.join("pocket_store").join("event.map"),

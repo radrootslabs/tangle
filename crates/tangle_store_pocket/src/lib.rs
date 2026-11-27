@@ -271,6 +271,14 @@ impl PocketStoreHandle {
         &self,
         last_offset: Option<u64>,
     ) -> Result<Vec<PocketStoredEvent>, PocketStoreError> {
+        self.scan_events_page(last_offset, usize::MAX)
+    }
+
+    pub fn scan_events_page(
+        &self,
+        last_offset: Option<u64>,
+        max_events: usize,
+    ) -> Result<Vec<PocketStoredEvent>, PocketStoreError> {
         let stats = self.store.stats().map_err(PocketStoreError::from_pocket)?;
         let end = u64::try_from(stats.event_bytes)
             .map_err(|_| PocketStoreError::invalid("Pocket event map size exceeds u64"))?;
@@ -285,7 +293,7 @@ impl PocketStoreHandle {
             None => event_map_start_offset(),
         };
         let mut events = Vec::new();
-        while offset < end {
+        while offset < end && events.len() < max_events {
             let event = self
                 .store
                 .get_event_by_offset(offset)

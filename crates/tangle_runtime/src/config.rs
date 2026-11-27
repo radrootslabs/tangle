@@ -1421,7 +1421,7 @@ fn insert_unique(
     }
 }
 
-fn canonical_store_path(path: &Path) -> Result<PathBuf, BaseRelayError> {
+pub(crate) fn canonical_store_path(path: &Path) -> Result<PathBuf, BaseRelayError> {
     let error = |source: io::Error| {
         BaseRelayError::invalid(format!(
             "invalid pocket data directory `{}`: {source}",

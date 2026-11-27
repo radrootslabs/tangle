@@ -234,6 +234,45 @@ standalone functional acceptance, independent conformance, and target capacity.
   HLL boundaries, and independent event and signed group state after restart.
   An actual retained-store adoption remains subject to A.2.
 
+### Continuation checkpoint after TANGLE-05
+
+Implementation paused during TANGLE-06. TANGLE-00 through TANGLE-05 are
+accepted, ending at `b501214`. Resume from the local commit containing this
+checkpoint. The private tracker has TANGLE-05 closed and TANGLE-06 in progress.
+The backup, restore and export code is a locally verified candidate. Its full
+checkpoint acceptance is still due.
+
+- `backup.rs` stages a v2 tenant bundle with the Pocket files and persisted
+  tenant identity. It validates the exact checksum membership and secret-free
+  layout before publication. Restore checks the selected tenant identity,
+  rechecks copied bytes, verifies event signatures, and opens the recovered
+  Pocket and group runtime before publishing the clean target.
+- `export.rs` reads Pocket records in bounded pages and stages the JSONL and
+  checksum manifest. The manifest is published after the JSONL. `artifact.rs`
+  provides same-parent staging and atomic no-replace publication on Linux
+  and Apple targets. If a process stops between the two export publications,
+  treat the JSONL without its manifest as incomplete. Preserve it for manual
+  reconciliation and retry to a fresh destination.
+- On macOS ARM64 with Rust 1.99.0, Extbuild doctor, routed
+  `cargo fmt --all -- --check`, `cargo check --locked --workspace --all-targets`,
+  `cargo clippy --locked --workspace --all-targets -- -D warnings`, and
+  `cargo test --locked -p tangle -p tangle_runtime -p tangle_store_pocket --no-fail-fast`
+  passed. The three packages ran 309 tests. Those results include the existing
+  backup/export and restore tests. Linux publication has not been exercised.
+
+To close TANGLE-06, add a tenant-scoped serving-binary round trip for restored
+events, signed group state and exact export IDs. Cover an export that crosses
+the page boundary, foreign and malformed manifests, missing and unexpected
+members, unsafe or overlapping paths, and staging cleanup after failed
+publication. Keep the embeddable portable backup contract and optional JSONL
+import disposition. Use only disposable fixtures for this acceptance.
+
+Then continue TANGLE-07 through TANGLE-10 in order. TANGLE-07 requires the
+typed downstream cutover before retiring the legacy-shaped parser.
+TANGLE-08 owns the independent black-box runner. TANGLE-09 owns empirical
+capacity measurement, and TANGLE-10 additionally needs the actual A.4 hardware,
+workload and threshold input. This checkpoint records local progress only.
+
 ## Handoff step disposition
 
 `Reuse` identifies current code or tests to preserve and requalify.

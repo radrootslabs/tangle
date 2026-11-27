@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod artifact;
 pub mod backup;
 pub(crate) mod client_message;
 pub mod config;

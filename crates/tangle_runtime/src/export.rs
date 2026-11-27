@@ -2,16 +2,19 @@
 
 use crate::{
     TANGLE_RELAY_VERSION,
+    artifact::{
+        ArtifactStage, create_private_file, publish_no_replace, require_absent, sync_directory,
+    },
     backup::{
-        TANGLE_SPEC_VERSION, file_sha256_hex, load_selected_tenant_config, now_unix_seconds,
+        OfflineTenant, TANGLE_SPEC_VERSION, file_sha256_hex, now_unix_seconds,
         tenant_manifest_source, write_json_file,
     },
-    store_authority::TenantStoreAuthority,
+    store_authority::{STORE_SCAN_PAGE_EVENTS, TenantStoreAuthority},
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::{self, File},
-    io::Write,
+    fs,
+    io::{BufWriter, Write},
     path::{Path, PathBuf},
     str,
 };
@@ -54,59 +57,57 @@ struct TenantExportEventsManifest {
 }
 
 pub fn export_tenant(request: TenantExportRequest<'_>) -> Result<TenantExportReport, String> {
-    let tenant = load_selected_tenant_config(request.config_path, request.tenant_id)?;
+    let offline = OfflineTenant::load(request.config_path, request.tenant_id)?;
+    let tenant = offline.tenant();
     if !tenant.backup_export().export_enabled() {
         return Err(format!(
             "tenant export is disabled for {}",
-            tenant.tenant_id().as_str()
+            tenant.tenant_id()
         ));
     }
-    let output = PathBuf::from(request.output);
-    if output.exists() {
-        return Err(format!(
-            "export output already exists: {}",
-            output.display()
-        ));
-    }
-    let manifest_path = export_manifest_path(&output)?;
-    if manifest_path.exists() {
-        return Err(format!(
-            "export manifest already exists: {}",
-            manifest_path.display()
-        ));
-    }
+    let output = offline.checked_path(Path::new(request.output), false)?;
+    require_absent(&output, "export output")?;
+    let manifest_path = offline.checked_path(&export_manifest_path(&output)?, false)?;
+    require_absent(&manifest_path, "export manifest")?;
     let _authority =
-        TenantStoreAuthority::for_offline(&tenant).map_err(|error| error.to_string())?;
-    if let Some(parent) = output.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)
-            .map_err(|error| format!("failed to create {}: {error}", parent.display()))?;
-    }
+        TenantStoreAuthority::for_offline(tenant).map_err(|error| error.to_string())?;
+    let stage = ArtifactStage::create(&output)?;
+    let staged_output = stage.path().join("events.jsonl");
+    let staged_manifest = stage.path().join("manifest.json");
     let handle =
         PocketStoreHandle::open(tenant.pocket_config()).map_err(|error| error.to_string())?;
-    let events = handle.scan_events().map_err(|error| error.to_string())?;
-    let mut file = File::create(&output)
-        .map_err(|error| format!("failed to create {}: {error}", output.display()))?;
-    for stored in &events {
-        let raw = serde_json::to_string(&pocket_event_json(stored.event())?)
+    let mut writer = BufWriter::new(create_private_file(&staged_output)?);
+    let mut offset = None;
+    let mut event_count = 0_u64;
+    loop {
+        let page = handle
+            .scan_events_page(offset, STORE_SCAN_PAGE_EVENTS)
             .map_err(|error| error.to_string())?;
-        file.write_all(raw.as_bytes())
-            .map_err(|error| format!("failed to write {}: {error}", output.display()))?;
-        file.write_all(b"\n")
-            .map_err(|error| format!("failed to write {}: {error}", output.display()))?;
+        if page.is_empty() {
+            break;
+        }
+        for stored in page {
+            serde_json::to_writer(&mut writer, &pocket_event_json(stored.event())?)
+                .map_err(|error| error.to_string())?;
+            writer.write_all(b"\n").map_err(|error| error.to_string())?;
+            offset = Some(stored.store_offset());
+            event_count = event_count
+                .checked_add(1)
+                .ok_or_else(|| "event count overflow".to_owned())?;
+        }
     }
-    file.sync_all()
-        .map_err(|error| format!("failed to sync {}: {error}", output.display()))?;
-    drop(file);
-    let (sha256, size_bytes) = file_sha256_hex(&output)?;
-    let event_count = u64::try_from(events.len()).expect("event count fits u64");
+    writer
+        .flush()
+        .and_then(|()| writer.get_ref().sync_all())
+        .map_err(|error| error.to_string())?;
+    drop(writer);
+    let (sha256, size_bytes) = file_sha256_hex(&staged_output)?;
     let manifest = TenantExportManifest {
         schema: EXPORT_SCHEMA.to_owned(),
         tangle_version: TANGLE_RELAY_VERSION.to_owned(),
         tangle_spec_version: TANGLE_SPEC_VERSION.to_owned(),
         created_at: now_unix_seconds()?,
-        source: tenant_manifest_source(&tenant),
+        source: tenant_manifest_source(tenant),
         events: TenantExportEventsManifest {
             path: output
                 .file_name()
@@ -120,7 +121,28 @@ pub fn export_tenant(request: TenantExportRequest<'_>) -> Result<TenantExportRep
             size_bytes,
         },
     };
-    write_json_file(&manifest_path, &manifest)?;
+    write_json_file(&staged_manifest, &manifest)?;
+    fs::hard_link(&staged_output, &output)
+        .map_err(|error| format!("failed to publish {}: {error}", output.display()))?;
+    if let Err(error) = publish_no_replace(&staged_manifest, &manifest_path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if let (Ok(staged), Ok(published)) =
+                (fs::metadata(&staged_output), fs::symlink_metadata(&output))
+                && staged.dev() == published.dev()
+                && staged.ino() == published.ino()
+            {
+                let _ = fs::remove_file(&output);
+            }
+        }
+        return Err(error);
+    }
+    sync_directory(
+        output
+            .parent()
+            .ok_or_else(|| "export path has no parent".to_owned())?,
+    )?;
     Ok(TenantExportReport {
         tenant_id: tenant.tenant_id().as_str().to_owned(),
         output_path: output.display().to_string(),
@@ -269,7 +291,7 @@ mod tests {
             } else {
                 "beta"
             };
-            let tenant = super::load_selected_tenant_config(
+            let tenant = crate::backup::load_selected_tenant_config(
                 self.host_config.to_str().expect("host config path"),
                 name,
             )

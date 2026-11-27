@@ -571,7 +571,7 @@ fn validate_final_backup_path(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn staging_path(path: &Path) -> Result<PathBuf, String> {
+pub(crate) fn staging_path(path: &Path) -> Result<PathBuf, String> {
     let name = path
         .file_name()
         .and_then(|name| name.to_str())

@@ -12,12 +12,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub(crate) const STORE_LOCK: &str = ".tangle-store.lock";
-const STORE_IDENTITY: &str = "tangle-tenant.json";
+const STORE_LOCK: &str = ".tangle-store.lock";
+pub(crate) const STORE_IDENTITY: &str = "tangle-tenant.json";
 const PENDING_IDENTITY: &str = ".tangle-tenant.pending";
 const IDENTITY_SCHEMA: &str = "tangle.tenant.store.v1";
 const MAX_IDENTITY_BYTES: u64 = 16 * 1024;
-const PERSISTENT_POCKET_FILES: [&str; 2] = ["event.map", "lmdb/data.mdb"];
+pub(crate) const PERSISTENT_POCKET_FILES: [&str; 2] = ["event.map", "lmdb/data.mdb"];
+pub(crate) const STORE_SCAN_PAGE_EVENTS: usize = 128;
 
 pub fn adopt_tenant_store(
     config_path: &str,
@@ -215,7 +216,7 @@ impl TenantStoreAuthority {
     }
 }
 
-fn check_regular_file(path: &Path) -> Result<Option<fs::Metadata>, BaseRelayError> {
+pub(crate) fn check_regular_file(path: &Path) -> Result<Option<fs::Metadata>, BaseRelayError> {
     let metadata = path_metadata(path)?;
     if let Some(metadata) = &metadata {
         #[cfg(unix)]
