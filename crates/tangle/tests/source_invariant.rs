@@ -97,7 +97,9 @@ fn tangle_v1_mvp_source_invariants_guard_tenancy_boundaries() {
         "host config must not synthesize a default tenant when no active tenant exists"
     );
     assert!(
-        config_source.contains("insert_unique(\"pocket data directory\""),
+        config_source.contains("fn canonical_store_path")
+            && config_source.contains("duplicate tenant pocket data directory")
+            && config_source.contains("overlapping tenant pocket data directories"),
         "tenant config validation must reject shared Pocket store directories"
     );
     assert!(

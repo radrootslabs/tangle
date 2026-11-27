@@ -1,0 +1,489 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Tangle tenant configuration",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "tenant_id": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]{0,63}$"
+    },
+    "tenant_schema": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,63}$"
+    },
+    "host": {
+      "type": "string",
+      "minLength": 1
+    },
+    "relay_url": {
+      "type": "string",
+      "pattern": "^wss?://[^\\s]+$"
+    },
+    "inactive": {
+      "type": "boolean"
+    },
+    "info": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "contact": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "icon": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        }
+      },
+      "required": [
+        "name"
+      ]
+    },
+    "pocket": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "data_directory": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sync_policy": {
+          "enum": [
+            "flush_on_write",
+            "flush_on_shutdown"
+          ]
+        }
+      },
+      "required": [
+        "data_directory",
+        "sync_policy"
+      ]
+    },
+    "pocket_query": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "allow_scraping": {
+          "type": "boolean"
+        },
+        "allow_scrape_if_limited_to": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "allow_scrape_if_max_seconds": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 86400
+        }
+      },
+      "required": [
+        "allow_scraping",
+        "allow_scrape_if_limited_to",
+        "allow_scrape_if_max_seconds"
+      ]
+    },
+    "groups": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "canonical_relay_url": {
+          "oneOf": [
+            {
+              "type": "string",
+              "pattern": "^wss?://[^\\s]+$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "relay_secret": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "owner_pubkeys": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          }
+        },
+        "admin_pubkeys": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          }
+        },
+        "policy": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "public_join": {
+              "type": "boolean"
+            },
+            "invites_enabled": {
+              "const": false
+            }
+          }
+        },
+        "limits": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "max_group_id_bytes": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "max_group_tags_per_event": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "max_supported_kinds": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "max_member_list_pubkeys": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "max_outbox_replay_batch": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        }
+      },
+      "required": [
+        "enabled",
+        "relay_secret"
+      ],
+      "if": {
+        "properties": {
+          "enabled": {
+            "const": true
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "canonical_relay_url"
+        ],
+        "properties": {
+          "canonical_relay_url": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "auth": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "challenge_ttl_seconds": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "created_at_skew_seconds": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "required": [
+        "challenge_ttl_seconds",
+        "created_at_skew_seconds"
+      ]
+    },
+    "limits": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "max_message_length": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_subid_length": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_subscriptions_per_connection": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_filters_per_request": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_tag_values_per_filter": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_query_complexity": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_limit": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "default_limit": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_event_tags": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_content_length": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "broadcast_channel_capacity": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "per_connection_outbound_queue": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "required": [
+        "max_message_length",
+        "max_subid_length",
+        "max_subscriptions_per_connection",
+        "max_filters_per_request",
+        "max_tag_values_per_filter",
+        "max_query_complexity",
+        "max_limit",
+        "default_limit",
+        "max_event_tags",
+        "max_content_length",
+        "broadcast_channel_capacity",
+        "per_connection_outbound_queue"
+      ]
+    },
+    "rate_limits": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "auth": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "per_ip": {
+              "$ref": "#/$defs/rateLimitRule"
+            },
+            "per_pubkey": {
+              "$ref": "#/$defs/rateLimitRule"
+            },
+            "failures": {
+              "$ref": "#/$defs/rateLimitRule"
+            },
+            "failures_per_ip": {
+              "$ref": "#/$defs/rateLimitRule"
+            }
+          },
+          "required": [
+            "per_ip",
+            "per_pubkey",
+            "failures",
+            "failures_per_ip"
+          ]
+        },
+        "event": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "per_ip": {
+              "$ref": "#/$defs/rateLimitRule"
+            },
+            "per_pubkey": {
+              "$ref": "#/$defs/rateLimitRule"
+            },
+            "per_kind": {
+              "$ref": "#/$defs/rateLimitRule"
+            }
+          },
+          "required": [
+            "per_ip",
+            "per_pubkey",
+            "per_kind"
+          ]
+        },
+        "group": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "write_per_ip": {
+              "$ref": "#/$defs/rateLimitRule"
+            },
+            "write_per_pubkey": {
+              "$ref": "#/$defs/rateLimitRule"
+            },
+            "write_per_group": {
+              "$ref": "#/$defs/rateLimitRule"
+            },
+            "write_per_kind": {
+              "$ref": "#/$defs/rateLimitRule"
+            },
+            "join_flow": {
+              "$ref": "#/$defs/rateLimitRule"
+            },
+            "join_flow_per_ip": {
+              "$ref": "#/$defs/rateLimitRule"
+            }
+          },
+          "required": [
+            "write_per_ip",
+            "write_per_pubkey",
+            "write_per_group",
+            "write_per_kind",
+            "join_flow",
+            "join_flow_per_ip"
+          ]
+        },
+        "req": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "per_ip": {
+              "$ref": "#/$defs/rateLimitRule"
+            },
+            "per_connection": {
+              "$ref": "#/$defs/rateLimitRule"
+            },
+            "per_pubkey": {
+              "$ref": "#/$defs/rateLimitRule"
+            },
+            "per_group": {
+              "$ref": "#/$defs/rateLimitRule"
+            },
+            "per_kind": {
+              "$ref": "#/$defs/rateLimitRule"
+            },
+            "broad": {
+              "$ref": "#/$defs/rateLimitRule"
+            }
+          },
+          "required": [
+            "per_ip",
+            "per_connection",
+            "per_pubkey",
+            "per_group",
+            "per_kind",
+            "broad"
+          ]
+        },
+        "count": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "per_ip": {
+              "$ref": "#/$defs/rateLimitRule"
+            },
+            "per_connection": {
+              "$ref": "#/$defs/rateLimitRule"
+            },
+            "per_pubkey": {
+              "$ref": "#/$defs/rateLimitRule"
+            },
+            "per_group": {
+              "$ref": "#/$defs/rateLimitRule"
+            },
+            "per_kind": {
+              "$ref": "#/$defs/rateLimitRule"
+            },
+            "broad": {
+              "$ref": "#/$defs/rateLimitRule"
+            }
+          },
+          "required": [
+            "per_ip",
+            "per_connection",
+            "per_pubkey",
+            "per_group",
+            "per_kind",
+            "broad"
+          ]
+        }
+      },
+      "required": [
+        "auth",
+        "event",
+        "group",
+        "req",
+        "count"
+      ]
+    },
+    "backup_export": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "backup_enabled": {
+          "type": "boolean"
+        },
+        "export_enabled": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "backup_enabled",
+        "export_enabled"
+      ]
+    }
+  },
+  "required": [
+    "tenant_id",
+    "tenant_schema",
+    "host",
+    "relay_url",
+    "info",
+    "pocket",
+    "pocket_query",
+    "groups",
+    "auth",
+    "limits",
+    "rate_limits"
+  ],
+  "$defs": {
+    "rateLimitRule": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "window_seconds": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_hits": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "required": [
+        "window_seconds",
+        "max_hits"
+      ]
+    }
+  }
+}

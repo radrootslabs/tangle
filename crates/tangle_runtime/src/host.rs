@@ -624,7 +624,6 @@ mod tests {
         let root = temp_root("active-open-failure");
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).expect("root");
-        fs::write(root.join("broken-pocket"), "not a directory").expect("file");
         let config = config_set(
             &root,
             vec![tenant_config_with_pocket_path(
@@ -637,6 +636,7 @@ mod tests {
                 root.join("broken-pocket"),
             )],
         );
+        fs::write(root.join("broken-pocket"), "not a directory").expect("file");
 
         let error = TangleHostRuntime::open(config).expect_err("open failure");
         assert!(error.message().contains("failed to open active tenant"));

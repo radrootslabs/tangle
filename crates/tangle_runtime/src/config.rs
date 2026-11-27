@@ -13,8 +13,10 @@ use crate::{
     tenant::{CanonicalHost, TenantId, TenantRelayUrl, TenantSchema},
 };
 use serde::Deserialize;
+use serde_json::value::RawValue;
 use std::{
     collections::BTreeSet,
+    fs, io,
     net::SocketAddr,
     path::{Component, Path, PathBuf},
 };
@@ -44,8 +46,13 @@ pub struct TangleHostRuntimeConfigSet {
 impl TangleHostRuntimeConfigSet {
     pub fn new(
         host: TangleHostRuntimeConfig,
-        tenants: Vec<TenantRuntimeConfig>,
+        mut tenants: Vec<TenantRuntimeConfig>,
     ) -> Result<Self, BaseRelayError> {
+        for tenant in &mut tenants {
+            tenant.set_store_path(canonical_store_path(
+                tenant.pocket_config().data_directory(),
+            )?)?;
+        }
         validate_tenant_config_set(&tenants)?;
         Ok(Self { host, tenants })
     }
@@ -285,6 +292,7 @@ pub struct TenantRuntimeConfig {
     pocket: PocketStoreConfig,
     pocket_query: PocketQueryConfig,
     groups: GroupRuntimeConfig,
+    relay_self_pubkey: PublicKeyHex,
     auth_ttl_seconds: u64,
     auth_created_at_skew_seconds: u64,
     limits: BaseRelayRuntimeLimitsConfig,
@@ -329,13 +337,43 @@ impl TenantRuntimeConfig {
         &self.groups
     }
 
-    pub fn relay_self_pubkey(&self) -> Result<Option<PublicKeyHex>, BaseRelayError> {
-        self.groups
-            .relay_secret()
-            .map(|secret| RelaySigner::from_secret_hex(secret.expose_for_signing()))
-            .transpose()
-            .map(|signer| signer.map(|signer| signer.public_key().clone()))
-            .map_err(BaseRelayError::invalid)
+    pub fn relay_self_pubkey(&self) -> &PublicKeyHex {
+        &self.relay_self_pubkey
+    }
+
+    pub fn redacted_summary(&self) -> serde_json::Value {
+        serde_json::json!({
+            "tenant_id": self.tenant_id().as_str(),
+            "tenant_schema": self.tenant_schema().as_str(),
+            "host": self.host().as_str(),
+            "relay_url": self.relay_url().as_str(),
+            "inactive": self.inactive(),
+            "info": {
+                "name": self.info().name(),
+                "description": self.info().description(),
+                "contact": self.info().contact(),
+                "icon": self.info().icon()
+            },
+            "pocket": {
+                "data_directory": self.pocket_config().data_directory().display().to_string(),
+                "sync_policy": format!("{:?}", self.pocket_config().sync_policy())
+            },
+            "groups": {
+                "enabled": self.groups().enabled(),
+                "relay_secret": "<redacted>",
+                "relay_self": self.relay_self_pubkey().as_str()
+            },
+            "backup_export": {
+                "backup_enabled": self.backup_export().backup_enabled(),
+                "export_enabled": self.backup_export().export_enabled()
+            }
+        })
+    }
+
+    pub(crate) fn set_store_path(&mut self, path: PathBuf) -> Result<(), BaseRelayError> {
+        self.pocket = PocketStoreConfig::new(path, self.pocket.sync_policy())
+            .map_err(|error| BaseRelayError::invalid(error.to_string()))?;
+        Ok(())
     }
 
     pub fn auth_ttl_seconds(&self) -> u64 {
@@ -721,7 +759,7 @@ impl Default for TangleTrustedProxyConfigDocument {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TenantRuntimeConfigDocument {
     tenant_id: String,
@@ -733,7 +771,7 @@ struct TenantRuntimeConfigDocument {
     info: TenantRelayInfoConfigDocument,
     pocket: TenantPocketConfigDocument,
     pocket_query: BaseRelayPocketQueryConfigDocument,
-    groups: serde_json::Value,
+    groups: Box<RawValue>,
     auth: BaseRelayAuthConfigDocument,
     limits: BaseRelayRuntimeLimitsDocument,
     rate_limits: BaseRelayRateLimitsDocument,
@@ -966,6 +1004,11 @@ pub fn parse_tenant_runtime_config_json(raw: &str) -> Result<TenantRuntimeConfig
     let tenant_schema = TenantSchema::new(document.tenant_schema)?;
     let host = CanonicalHost::new(document.host)?;
     let relay_url = TenantRelayUrl::new(document.relay_url)?;
+    if relay_url.authority() != &host {
+        return Err(BaseRelayError::invalid(
+            "relay_url authority must match host",
+        ));
+    }
     let pocket = PocketStoreConfig::new(
         PathBuf::from(document.pocket.data_directory),
         match document.pocket.sync_policy {
@@ -974,11 +1017,15 @@ pub fn parse_tenant_runtime_config_json(raw: &str) -> Result<TenantRuntimeConfig
         },
     )
     .map_err(|error| BaseRelayError::invalid(error.to_string()))?;
-    let groups_raw = serde_json::to_string(&document.groups).map_err(|error| {
-        BaseRelayError::invalid(format!("groups config JSON is invalid: {error}"))
-    })?;
-    let groups = tangle_groups::parse_group_runtime_config_json(&groups_raw)
+    let groups = tangle_groups::parse_group_runtime_config_json(document.groups.get())
         .map_err(|error| BaseRelayError::invalid(error.to_string()))?;
+    let relay_secret = groups.relay_secret().ok_or_else(|| {
+        BaseRelayError::invalid("groups.relay_secret is required for the tenant relay identity")
+    })?;
+    let relay_self_pubkey = RelaySigner::from_secret_hex(relay_secret.expose_for_signing())
+        .map_err(BaseRelayError::invalid)?
+        .public_key()
+        .clone();
     if let Some(group_relay_url) = groups.canonical_relay_url()
         && group_relay_url.as_str() != relay_url.as_str()
     {
@@ -1008,6 +1055,7 @@ pub fn parse_tenant_runtime_config_json(raw: &str) -> Result<TenantRuntimeConfig
         pocket,
         pocket_query,
         groups,
+        relay_self_pubkey,
         auth_ttl_seconds: document.auth.challenge_ttl_seconds,
         auth_created_at_skew_seconds: document.auth.created_at_skew_seconds,
         limits,
@@ -1280,15 +1328,25 @@ fn validate_tenant_config_set(tenants: &[TenantRuntimeConfig]) -> Result<(), Bas
         )?;
         insert_unique("host", tenant.host().as_str(), &mut hosts)?;
         insert_unique("relay_url", tenant.relay_url().as_str(), &mut relay_urls)?;
-        if let Some(pubkey) = tenant.relay_self_pubkey()? {
-            insert_unique(
-                "relay self pubkey",
-                pubkey.as_str(),
-                &mut relay_self_pubkeys,
-            )?;
+        insert_unique(
+            "relay self pubkey",
+            tenant.relay_self_pubkey().as_str(),
+            &mut relay_self_pubkeys,
+        )?;
+        let store_path = tenant.pocket_config().data_directory();
+        if store_paths.contains(store_path) {
+            return Err(BaseRelayError::invalid(
+                "duplicate tenant pocket data directory",
+            ));
         }
-        let store_path = canonical_path_key(tenant.pocket_config().data_directory());
-        insert_unique("pocket data directory", &store_path, &mut store_paths)?;
+        if store_paths.iter().any(|previous: &&Path| {
+            previous.starts_with(store_path) || store_path.starts_with(previous)
+        }) {
+            return Err(BaseRelayError::invalid(
+                "overlapping tenant pocket data directories",
+            ));
+        }
+        store_paths.insert(store_path);
     }
     Ok(())
 }
@@ -1308,19 +1366,41 @@ fn insert_unique(
     }
 }
 
-fn canonical_path_key(path: &Path) -> String {
-    let mut normalized = PathBuf::new();
-    for component in path.components() {
+fn canonical_store_path(path: &Path) -> Result<PathBuf, BaseRelayError> {
+    let error = |source: io::Error| {
+        BaseRelayError::invalid(format!(
+            "invalid pocket data directory `{}`: {source}",
+            path.display()
+        ))
+    };
+    let absolute = std::path::absolute(path).map_err(error)?;
+    let mut resolved = PathBuf::new();
+    for component in absolute.components() {
         match component {
             Component::CurDir => {}
             Component::ParentDir => {
-                normalized.pop();
+                resolved.pop();
             }
-            Component::Normal(part) => normalized.push(part),
-            Component::RootDir | Component::Prefix(_) => normalized.push(component.as_os_str()),
+            Component::Normal(part) => {
+                resolved.push(part);
+                match fs::symlink_metadata(&resolved) {
+                    Ok(_) => {
+                        resolved = fs::canonicalize(&resolved).map_err(error)?;
+                        if !resolved.is_dir() {
+                            return Err(BaseRelayError::invalid(format!(
+                                "pocket data directory `{}` has a non-directory component",
+                                path.display()
+                            )));
+                        }
+                    }
+                    Err(source) if source.kind() == io::ErrorKind::NotFound => {}
+                    Err(source) => return Err(error(source)),
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => resolved.push(component.as_os_str()),
         }
     }
-    normalized.to_string_lossy().into_owned()
+    Ok(resolved)
 }
 
 #[cfg(test)]
@@ -1373,7 +1453,7 @@ mod tests {
         );
         assert_eq!(
             config.pocket_config().data_directory(),
-            Path::new("runtime/tenants/farmers_market/pocket")
+            Path::new("data/farmers_market/pocket")
         );
         assert_eq!(
             config.pocket_config().sync_policy(),
@@ -1386,7 +1466,7 @@ mod tests {
         assert_eq!(config.rate_limits().auth().per_ip().max_hits(), 120);
         assert!(config.backup_export().backup_enabled());
         assert!(config.backup_export().export_enabled());
-        assert!(config.relay_self_pubkey().expect("relay self").is_some());
+        assert_eq!(config.relay_self_pubkey().as_str().len(), 64);
     }
 
     #[test]
@@ -1405,6 +1485,101 @@ mod tests {
                 .prefixed_message(),
             "invalid: legacy single-relay config is not supported"
         );
+    }
+
+    #[test]
+    fn tenant_identity_is_validated_and_reported_without_groups() {
+        let mut tenant = first_tenant_value();
+        let secret = "7".repeat(64);
+        tenant["groups"] = json!({"enabled": false, "relay_secret": secret});
+        let parsed = tenant_from_value(tenant.clone());
+        let relay_self = parsed.relay_self_pubkey().as_str();
+        let document = crate::nip11::BaseRelayInfoConfig::from_tenant_config(&parsed)
+            .expect("NIP-11 config")
+            .build_document()
+            .expect("NIP-11 document");
+        let document = serde_json::to_value(document).expect("NIP-11 JSON");
+        assert_eq!(document["self"], relay_self);
+        assert_eq!(
+            parsed.redacted_summary()["groups"]["relay_self"],
+            relay_self
+        );
+        assert!(!parsed.redacted_summary().to_string().contains(&secret));
+        assert!(!format!("{parsed:?}").contains(&secret));
+
+        tenant["groups"] = json!({"enabled": false});
+        assert!(parse_tenant_runtime_config_json(&tenant.to_string()).is_err());
+        tenant["groups"]["relay_secret"] = json!("0".repeat(64));
+        assert!(parse_tenant_runtime_config_json(&tenant.to_string()).is_err());
+    }
+
+    #[test]
+    fn tenant_config_validates_authority_and_rejects_duplicate_group_fields() {
+        let mut tenant = first_tenant_value();
+        tenant["host"] = json!("relay.radroots.test:7000");
+        assert!(
+            parse_tenant_runtime_config_json(&tenant.to_string())
+                .expect_err("mismatched authority")
+                .prefixed_message()
+                .contains("authority must match")
+        );
+
+        let raw = include_str!("../../../config/tenants/farmers_market.example.json");
+        let duplicate = raw.replacen(
+            "\"enabled\": true",
+            "\"enabled\": false, \"enabled\": true",
+            1,
+        );
+        assert!(
+            parse_tenant_runtime_config_json(&duplicate)
+                .expect_err("duplicate group setting")
+                .prefixed_message()
+                .contains("duplicate field")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn host_loader_resolves_store_paths_and_rejects_aliases_of_missing_leaves() {
+        use std::{
+            fs,
+            os::unix::fs::symlink,
+            time::{SystemTime, UNIX_EPOCH},
+        };
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("tangle-host-loader-{}-{stamp}", std::process::id()));
+        fs::create_dir_all(root.join("tenants")).expect("tenant directory");
+        fs::create_dir(root.join("stores")).expect("existing store parent");
+        symlink(root.join("stores"), root.join("alias")).expect("store alias");
+        let host = root.join("tangle.host.json");
+        fs::write(
+            &host,
+            include_str!("../../../config/tangle.host.example.json"),
+        )
+        .expect("host config");
+        let mut first = first_tenant_value();
+        first["pocket"]["data_directory"] = json!("stores/tenant/pocket");
+        fs::write(root.join("tenants/first.json"), first.to_string()).expect("first tenant");
+        let set = crate::load_tangle_host_runtime_config(&host).expect("relative store");
+        let expected = fs::canonicalize(&root)
+            .expect("fixture root")
+            .join("stores/tenant/pocket");
+        assert_eq!(set.tenants()[0].pocket_config().data_directory(), expected);
+        assert!(!expected.exists());
+        let mut second = second_tenant_value();
+        second["pocket"]["data_directory"] = json!("alias/tenant/pocket");
+        fs::write(root.join("tenants/second.json"), second.to_string()).expect("second tenant");
+        assert!(
+            crate::load_tangle_host_runtime_config(&host)
+                .expect_err("duplicate store through its existing parent")
+                .to_string()
+                .contains("duplicate tenant pocket data directory")
+        );
+        fs::remove_dir_all(&root).expect("remove fixture");
     }
 
     #[test]
@@ -1451,18 +1626,6 @@ mod tests {
         assert!(
             TangleHostRuntimeConfigSet::new(
                 host.clone(),
-                vec![
-                    first.clone(),
-                    mutate_second("relay_url", "wss://relay.radroots.test")
-                ]
-            )
-            .expect_err("relay url")
-            .prefixed_message()
-            .contains("duplicate tenant relay_url")
-        );
-        assert!(
-            TangleHostRuntimeConfigSet::new(
-                host.clone(),
                 vec![first.clone(), second_with_group_secret("7")]
             )
             .expect_err("relay self")
@@ -1474,12 +1637,21 @@ mod tests {
                 host.clone(),
                 vec![
                     first.clone(),
-                    second_with_store_path("./runtime/tenants/farmers_market/pocket")
+                    second_with_store_path("./data/farmers_market/pocket")
                 ]
             )
             .expect_err("store")
             .prefixed_message()
             .contains("duplicate tenant pocket data directory")
+        );
+        assert!(
+            TangleHostRuntimeConfigSet::new(
+                host.clone(),
+                vec![first, second_with_store_path("data/farmers_market")]
+            )
+            .expect_err("ancestor store")
+            .prefixed_message()
+            .contains("overlapping tenant pocket data directories")
         );
         assert_eq!(
             TangleHostRuntimeConfigSet::new(
@@ -1519,8 +1691,10 @@ mod tests {
     fn mutate_second(field: &str, field_value: &str) -> TenantRuntimeConfig {
         let mut value = second_tenant_value();
         value[field] = json!(field_value);
-        if field == "relay_url" {
-            value["groups"]["canonical_relay_url"] = json!(field_value);
+        if field == "host" {
+            let relay_url = format!("wss://{field_value}");
+            value["relay_url"] = json!(relay_url);
+            value["groups"]["canonical_relay_url"] = json!(relay_url);
         }
         tenant_from_value(value)
     }

@@ -120,8 +120,13 @@ pub fn load_tangle_host_runtime_config(
                 source,
             }
         })?;
-        let tenant =
+        let mut tenant =
             parse_tenant_runtime_config_json(&raw).map_err(TangleRuntimeLoadError::ParseConfig)?;
+        let store_path =
+            resolve_config_path(path.parent(), tenant.pocket_config().data_directory());
+        tenant
+            .set_store_path(store_path)
+            .map_err(TangleRuntimeLoadError::ParseConfig)?;
         tenants.push(tenant);
     }
     TangleHostRuntimeConfigSet::new(host, tenants).map_err(TangleRuntimeLoadError::ParseConfig)

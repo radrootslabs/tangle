@@ -103,7 +103,7 @@ pub fn export_tenant(request: TenantExportRequest<'_>) -> Result<TenantExportRep
         tangle_version: TANGLE_RELAY_VERSION.to_owned(),
         tangle_spec_version: TANGLE_SPEC_VERSION.to_owned(),
         created_at: now_unix_seconds()?,
-        source: tenant_manifest_source(&tenant)?,
+        source: tenant_manifest_source(&tenant),
         events: TenantExportEventsManifest {
             path: output
                 .file_name()

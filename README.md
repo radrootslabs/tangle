@@ -37,6 +37,15 @@ cargo run -p tangle -- tenant list --config "runtime/tangle.host.json"
 cargo run -p tangle -- run --config "runtime/tangle.host.json"
 ```
 
+Relative tenant directories and Pocket store paths resolve from the directory
+containing the host config. Each tenant supplies a distinct `groups.relay_secret`
+even with groups disabled. The relay derives its NIP-11 `self` identity from this
+key and uses the same key when it signs group events. Replace the example key
+with a private key unique to the tenant. Use the same authority in `host` and
+`relay_url`, and the same canonical URL in enabled groups. Use the
+[host and tenant schemas](config/schemas/) for editor validation and
+`tangle config validate` to check cross-field and filesystem rules.
+
 Check readiness and the tenant's NIP-11 document:
 
 ```sh

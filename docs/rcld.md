@@ -99,8 +99,8 @@ green. Preserve all required release checks at TANGLE-10.
   `config inspect --config … --redacted` and `tenant list --config`. Keep
   per-tenant `backup --output`, `restore --input --target-data-dir`, and
   `export --output` under `tenant`, all with `--config` and `--tenant`.
-  Default backups exclude secrets. Retain explicit opt-in for including secrets
-  in operator-controlled storage. Keep private events in authorized export
+  Default backups exclude secrets. Any inclusion of secrets requires explicit
+  opt-in and operator-controlled storage. Keep private events in authorized export
   artifacts only and redact them from logs. Restore a verified clean target.
 - **Benchmarks.** Identify reports by BENCH-001 through BENCH-004. Measure
   start-up with ten stores and also 100 if the intended tenant count requires
@@ -164,6 +164,20 @@ standalone functional acceptance, independent conformance, and target capacity.
   executable ran five cases, including required tenancy, stale API names, and
   Pocket-native and tenancy source boundaries. Later checkpoints qualify the
   runtime behavior changed from this baseline.
+
+### TANGLE-01 configuration evidence
+
+- The effective store base is the directory containing the host configuration.
+  Validation resolves symlink aliases through existing ancestors and detects
+  colliding or nested tenant store roots before any Pocket open.
+- `groups.relay_secret` remains the single identity input and is now required
+  even for group-disabled tenants. The public key derives during config
+  validation and appears in NIP-11, redacted config inspection, and tenant
+  manifests. The embedded relay retains its own configuration contract.
+- Routed format, locked all-target workspace check and strict Clippy passed.
+  The routed `tangle` and `tangle_runtime` suites ran 284 passing cases. Both
+  Draft 2020-12 schemas accepted the checked-in examples. Standalone config
+  validation and redacted inspection passed against those examples.
 
 ## Handoff step disposition
 

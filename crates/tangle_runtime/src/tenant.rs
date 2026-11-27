@@ -94,10 +94,11 @@ impl CanonicalHost {
         let lowercase = trimmed.to_ascii_lowercase();
         let (host, port) = split_host_port(&lowercase)?;
         validate_host_name(host)?;
-        if let Some(port) = port {
-            validate_port(port)?;
-        }
-        Ok(Self(lowercase))
+        let authority = match port {
+            Some(port) => format!("{host}:{}", parse_port(port)?),
+            None => lowercase,
+        };
+        Ok(Self(authority))
     }
 
     pub fn as_str(&self) -> &str {
@@ -112,7 +113,10 @@ impl fmt::Display for CanonicalHost {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct TenantRelayUrl(String);
+pub struct TenantRelayUrl {
+    value: String,
+    authority: CanonicalHost,
+}
 
 impl TenantRelayUrl {
     pub fn new(value: impl AsRef<str>) -> Result<Self, BaseRelayError> {
@@ -151,17 +155,24 @@ impl TenantRelayUrl {
         let suffix = rest
             .strip_prefix(authority)
             .expect("authority came from rest prefix");
-        Ok(Self(format!("{scheme}://{}{}", host.as_str(), suffix)))
+        Ok(Self {
+            value: format!("{scheme}://{}{suffix}", host.as_str()),
+            authority: host,
+        })
     }
 
     pub fn as_str(&self) -> &str {
-        &self.0
+        &self.value
+    }
+
+    pub fn authority(&self) -> &CanonicalHost {
+        &self.authority
     }
 }
 
 impl fmt::Display for TenantRelayUrl {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
+        formatter.write_str(self.as_str())
     }
 }
 
@@ -261,7 +272,7 @@ fn validate_host_name(host: &str) -> Result<(), BaseRelayError> {
     Ok(())
 }
 
-fn validate_port(port: &str) -> Result<(), BaseRelayError> {
+fn parse_port(port: &str) -> Result<u16, BaseRelayError> {
     if !port.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err(BaseRelayError::invalid("host port must be numeric"));
     }
@@ -273,7 +284,7 @@ fn validate_port(port: &str) -> Result<(), BaseRelayError> {
             "host port must be between 1 and 65535",
         ));
     }
-    Ok(())
+    Ok(parsed)
 }
 
 #[cfg(test)]

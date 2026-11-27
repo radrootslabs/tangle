@@ -363,34 +363,7 @@ pub fn inspect_config(config_path: &str, redacted: bool) -> Result<String, Strin
     let tenants = config
         .tenants()
         .iter()
-        .map(|tenant| {
-            serde_json::json!({
-                "tenant_id": tenant.tenant_id().as_str(),
-                "tenant_schema": tenant.tenant_schema().as_str(),
-                "host": tenant.host().as_str(),
-                "relay_url": tenant.relay_url().as_str(),
-                "inactive": tenant.inactive(),
-                "info": {
-                    "name": tenant.info().name(),
-                    "description": tenant.info().description(),
-                    "contact": tenant.info().contact(),
-                    "icon": tenant.info().icon()
-                },
-                "pocket": {
-                    "data_directory": tenant.pocket_config().data_directory().display().to_string(),
-                    "sync_policy": format!("{:?}", tenant.pocket_config().sync_policy())
-                },
-                "groups": {
-                    "enabled": tenant.groups().enabled(),
-                    "relay_secret": "<redacted>",
-                    "relay_self": tenant.relay_self_pubkey().ok().flatten().map(|pubkey| pubkey.as_str().to_owned())
-                },
-                "backup_export": {
-                    "backup_enabled": tenant.backup_export().backup_enabled(),
-                    "export_enabled": tenant.backup_export().export_enabled()
-                }
-            })
-        })
+        .map(tangle_runtime::config::TenantRuntimeConfig::redacted_summary)
         .collect::<Vec<_>>();
     serde_json::to_string_pretty(&serde_json::json!({
         "listen_addr": config.host().listen_addr().to_string(),

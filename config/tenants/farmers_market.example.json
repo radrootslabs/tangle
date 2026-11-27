@@ -11,7 +11,7 @@
     "icon": "https://radroots.test/icon.png"
   },
   "pocket": {
-    "data_directory": "runtime/tenants/farmers_market/pocket",
+    "data_directory": "data/farmers_market/pocket",
     "sync_policy": "flush_on_shutdown"
   },
   "pocket_query": {

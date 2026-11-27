@@ -38,7 +38,7 @@ pub struct BaseRelayInfoConfig {
     description: Option<String>,
     contact: Option<String>,
     icon: Option<String>,
-    groups: GroupRuntimeConfig,
+    relay_self: Option<PublicKeyHex>,
     limits: BaseRelayRuntimeLimitsConfig,
     software: String,
     version: String,
@@ -61,7 +61,7 @@ impl BaseRelayInfoConfig {
             description: None,
             contact: None,
             icon: None,
-            groups: runtime.groups().clone(),
+            relay_self: relay_self_from_groups(runtime.groups())?,
             limits: runtime.limits(),
             software: crate::TANGLE_RELAY_SOFTWARE.to_owned(),
             version: crate::TANGLE_RELAY_VERSION.to_owned(),
@@ -77,7 +77,7 @@ impl BaseRelayInfoConfig {
             description: tenant.info().description().map(str::to_owned),
             contact: tenant.info().contact().map(str::to_owned),
             icon: tenant.info().icon().map(str::to_owned),
-            groups: tenant.groups().clone(),
+            relay_self: Some(tenant.relay_self_pubkey().clone()),
             limits: tenant.limits(),
             software: crate::TANGLE_RELAY_SOFTWARE.to_owned(),
             version: crate::TANGLE_RELAY_VERSION.to_owned(),
@@ -108,13 +108,15 @@ impl BaseRelayInfoConfig {
     }
 
     pub fn build_document(&self) -> Result<BaseRelayInfoDocument, BaseRelayError> {
-        let relay_self = relay_self_from_groups(&self.groups)?;
         Ok(BaseRelayInfoDocument {
             name: self.name.clone(),
             description: self.description.clone(),
             contact: self.contact.clone(),
             icon: self.icon.clone(),
-            relay_self: relay_self.map(|pubkey| pubkey.as_str().to_owned()),
+            relay_self: self
+                .relay_self
+                .as_ref()
+                .map(|pubkey| pubkey.as_str().to_owned()),
             supported_nips: self.supported_nips.clone(),
             software: self.software.clone(),
             version: self.version.clone(),

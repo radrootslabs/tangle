@@ -1,0 +1,110 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Tangle host configuration",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "listen_addr": {
+      "type": "string",
+      "minLength": 1
+    },
+    "tenant_config_dir": {
+      "type": "string",
+      "minLength": 1
+    },
+    "limits": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "max_total_connections": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_total_subscriptions": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "tenant_startup_concurrency": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "required": [
+        "max_total_connections",
+        "max_total_subscriptions",
+        "tenant_startup_concurrency"
+      ]
+    },
+    "ops": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "expose_tenant_inventory": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "enabled",
+        "expose_tenant_inventory"
+      ]
+    },
+    "trusted_proxy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "trusted_peers": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      },
+      "required": [
+        "enabled"
+      ]
+    },
+    "observability": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tracing": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "filter": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "minLength": 1
+            },
+            "format": {
+              "enum": [
+                "compact",
+                "json",
+                null
+              ]
+            }
+          }
+        }
+      }
+    }
+  },
+  "required": [
+    "listen_addr",
+    "tenant_config_dir"
+  ]
+}

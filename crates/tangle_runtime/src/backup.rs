@@ -112,7 +112,7 @@ pub fn backup_tenant(request: TenantBackupRequest<'_>) -> Result<TenantBackupRep
     let snapshot_path = output.join(POCKET_STORE_DIR);
     copy_directory(tenant.pocket_config().data_directory(), &snapshot_path)?;
     let redacted_path = output.join(REDACTED_TENANT_CONFIG);
-    write_json_file(&redacted_path, &redacted_tenant_config_value(&tenant)?)?;
+    write_json_file(&redacted_path, &tenant.redacted_summary())?;
     let checksums = ChecksumManifest {
         schema: CHECKSUM_SCHEMA.to_owned(),
         algorithm: "sha256".to_owned(),
@@ -121,7 +121,7 @@ pub fn backup_tenant(request: TenantBackupRequest<'_>) -> Result<TenantBackupRep
     let checksum_path = output.join(CHECKSUM_MANIFEST);
     write_json_file(&checksum_path, &checksums)?;
     let (checksum_manifest_sha256, _) = file_sha256_hex(&checksum_path)?;
-    let source = tenant_manifest_source(&tenant)?;
+    let source = tenant_manifest_source(&tenant);
     let manifest = TenantBackupManifest {
         schema: BACKUP_SCHEMA.to_owned(),
         tangle_version: TANGLE_RELAY_VERSION.to_owned(),
@@ -209,50 +209,14 @@ pub(crate) fn load_selected_tenant_config(
         .ok_or_else(|| format!("tenant not found: {tenant_id}"))
 }
 
-pub(crate) fn tenant_manifest_source(
-    tenant: &TenantRuntimeConfig,
-) -> Result<TenantManifestSource, String> {
-    Ok(TenantManifestSource {
+pub(crate) fn tenant_manifest_source(tenant: &TenantRuntimeConfig) -> TenantManifestSource {
+    TenantManifestSource {
         tenant_id: tenant.tenant_id().as_str().to_owned(),
         tenant_schema: tenant.tenant_schema().as_str().to_owned(),
         host: tenant.host().as_str().to_owned(),
         relay_url: tenant.relay_url().as_str().to_owned(),
-        relay_self_pubkey: tenant
-            .relay_self_pubkey()
-            .map_err(|error| error.to_string())?
-            .map(|pubkey| pubkey.as_str().to_owned()),
-    })
-}
-
-pub(crate) fn redacted_tenant_config_value(
-    tenant: &TenantRuntimeConfig,
-) -> Result<serde_json::Value, String> {
-    Ok(serde_json::json!({
-        "tenant_id": tenant.tenant_id().as_str(),
-        "tenant_schema": tenant.tenant_schema().as_str(),
-        "host": tenant.host().as_str(),
-        "relay_url": tenant.relay_url().as_str(),
-        "inactive": tenant.inactive(),
-        "info": {
-            "name": tenant.info().name(),
-            "description": tenant.info().description(),
-            "contact": tenant.info().contact(),
-            "icon": tenant.info().icon()
-        },
-        "pocket": {
-            "data_directory": tenant.pocket_config().data_directory().display().to_string(),
-            "sync_policy": format!("{:?}", tenant.pocket_config().sync_policy())
-        },
-        "groups": {
-            "enabled": tenant.groups().enabled(),
-            "relay_secret": "<redacted>",
-            "relay_self": tenant.relay_self_pubkey().map_err(|error| error.to_string())?.map(|pubkey| pubkey.as_str().to_owned())
-        },
-        "backup_export": {
-            "backup_enabled": tenant.backup_export().backup_enabled(),
-            "export_enabled": tenant.backup_export().export_enabled()
-        }
-    }))
+        relay_self_pubkey: Some(tenant.relay_self_pubkey().as_str().to_owned()),
+    }
 }
 
 pub(crate) fn write_json_file<T>(path: &Path, value: &T) -> Result<(), String>
