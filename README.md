@@ -89,6 +89,11 @@ identity before publication and recreates the transient LMDB lock as needed.
 For a v1 bundle without a recorded relay public key, recover offline using the
 original relay and adopt the recovered store with a verified independent copy.
 
+For offline throughput measurements, run `tangle_backup_benchmark` from the
+`tangle_bench` package with a fresh output directory. The default workload
+seeds one million synthetic events and records backup, export, and checksum
+verification times in `report.json`. Pass a smaller event count for a smoke run.
+
 ## Protocol support
 
 - **All tenants:** [NIP-01](https://github.com/nostr-protocol/nips/blob/master/01.md), [NIP-11](https://github.com/nostr-protocol/nips/blob/master/11.md), [NIP-42](https://github.com/nostr-protocol/nips/blob/master/42.md), [NIP-45](https://github.com/nostr-protocol/nips/blob/master/45.md), and [NIP-70](https://github.com/nostr-protocol/nips/blob/master/70.md)
