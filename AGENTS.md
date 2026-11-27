@@ -4,7 +4,6 @@
 - do not make this repo responsible for user private-key custody, client-side signing, signer approval UX, remote-signer session control, wallet flows, account key management, platform-wide artifacts, publication, promotion, or deployment transport unless an approved spec assigns that responsibility here
 - product behavior should follow approved relay specs and repo-local adopted decisions when they conflict with legacy implementation details
 - virtual relay tenancy is required for `tangle_v1_mvp`; host and tenant relay boundaries must remain explicit runtime behavior
-- use [docs/rcld.md](docs/rcld.md) for the approved Tangle v1 MVP implementation sequence and acceptance gates
 - prefer the smallest coherent change that fully addresses the request; do not mix unrelated cleanup, speculative refactors, compatibility scaffolding, or roadmap work into the same change
 - inspect the relevant implementation, tests, manifests, specs, and docs before changing behavior
 - do not invent requirements, APIs, dependencies, release processes, or external integration behavior
