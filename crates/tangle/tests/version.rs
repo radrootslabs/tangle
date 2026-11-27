@@ -8,6 +8,10 @@ use std::{
 };
 use tangle_test_support::{FixtureKey, TANGLE_V2_RELAY_SECRET_HEX};
 
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+#[path = "support/tenant_artifacts.rs"]
+mod tenant_artifacts;
+
 #[test]
 fn tangle_version_command_reports_package_version() {
     let output = Command::new(env!("CARGO_BIN_EXE_tangle"))

@@ -1484,11 +1484,15 @@ dependencies = [
 name = "tangle"
 version = "0.1.0"
 dependencies = [
+ "futures-util",
  "serde_json",
+ "sha2 0.10.9",
+ "tangle_crypto",
  "tangle_protocol",
  "tangle_runtime",
  "tangle_test_support",
  "tokio",
+ "tokio-tungstenite",
 ]
 
 [[package]]

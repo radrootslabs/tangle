@@ -93,6 +93,19 @@ impl TenantStoreAuthority {
         Ok(authority)
     }
 
+    pub(crate) fn for_restore(
+        tenant: &TenantRuntimeConfig,
+        legacy: bool,
+    ) -> Result<Self, BaseRelayError> {
+        if !legacy {
+            return Self::for_offline(tenant);
+        }
+        let authority = Self::acquire(tenant.pocket_config().data_directory())?;
+        authority.check_layout()?;
+        authority.write_identity(&TenantStoreIdentity::from_config(tenant))?;
+        Ok(authority)
+    }
+
     fn adopt(&self, tenant: &TenantRuntimeConfig, preimage: &Path) -> Result<(), BaseRelayError> {
         self.check_layout()?;
         let expected = TenantStoreIdentity::from_config(tenant);

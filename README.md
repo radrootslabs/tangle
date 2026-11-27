@@ -82,6 +82,13 @@ writing the tenant identity record. It leaves the recovery copy intact. Keep the
 copy until the configured tenant starts and you have verified its events and
 group state.
 
+Tenant backups are written as v2 bundles. Restore also accepts v1 bundles
+whose checksummed payload and recorded tenant ID, schema, host, relay URL, and
+relay public key match the selected tenant. It binds the restored copy to that
+identity before publication and recreates the transient LMDB lock as needed.
+For a v1 bundle without a recorded relay public key, recover offline using the
+original relay and adopt the recovered store with a verified independent copy.
+
 ## Protocol support
 
 - **All tenants:** [NIP-01](https://github.com/nostr-protocol/nips/blob/master/01.md), [NIP-11](https://github.com/nostr-protocol/nips/blob/master/11.md), [NIP-42](https://github.com/nostr-protocol/nips/blob/master/42.md), [NIP-45](https://github.com/nostr-protocol/nips/blob/master/45.md), and [NIP-70](https://github.com/nostr-protocol/nips/blob/master/70.md)

@@ -115,3 +115,36 @@ pub(crate) fn sync_directory(directory: &Path) -> Result<(), String> {
         .and_then(|directory| directory.sync_all())
         .map_err(|error| format!("could not sync {}: {error}", directory.display()))
 }
+
+#[cfg(all(test, any(target_os = "linux", target_vendor = "apple")))]
+mod tests {
+    use super::{ArtifactStage, fs, staging_path};
+
+    #[test]
+    fn failed_directory_publication_keeps_the_existing_target_and_cleans_the_stage() {
+        let root =
+            staging_path(&std::env::temp_dir().join("tangle-artifact")).expect("temporary root");
+        fs::create_dir(&root).expect("test root");
+        let output = fs::canonicalize(&root)
+            .expect("canonical root")
+            .join("bundle");
+        let stage = ArtifactStage::create(&output).expect("stage");
+        let stage_path = stage.path().to_owned();
+        fs::write(stage_path.join("payload"), b"staged").expect("staged content");
+        fs::create_dir(&output).expect("another publisher claims the output after staging");
+        assert!(
+            stage
+                .publish_directory(&output)
+                .expect_err("output exists")
+                .contains("failed to publish")
+        );
+        drop(stage);
+        assert!(output.is_dir());
+        assert_eq!(
+            fs::read_dir(&output).expect("preserved directory").count(),
+            0
+        );
+        assert!(!stage_path.exists());
+        fs::remove_dir_all(root).expect("cleanup test root");
+    }
+}

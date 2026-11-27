@@ -24,6 +24,8 @@ use std::{
 };
 
 pub const TANGLE_SPEC_VERSION: &str = "tangle_v1_mvp";
+const LEGACY_BACKUP_SCHEMA: &str = "tangle.tenant.backup.v1";
+const LEGACY_POCKET_LOCK: &str = "pocket_store/lmdb/lock.mdb";
 const BACKUP_SCHEMA: &str = "tangle.tenant.backup.v2";
 const CHECKSUM_SCHEMA: &str = "tangle.tenant.checksums.v1";
 const POCKET_STORE_DIR: &str = "pocket_store";
@@ -134,6 +136,7 @@ pub fn backup_tenant(request: TenantBackupRequest<'_>) -> Result<TenantBackupRep
     copy_store_files(
         tenant.pocket_config().data_directory(),
         &stage.path().join(POCKET_STORE_DIR),
+        store_files(),
     )?;
     write_json_file(
         &stage.path().join(REDACTED_TENANT_CONFIG),
@@ -194,10 +197,11 @@ pub fn restore_tenant(request: TenantRestoreRequest<'_>) -> Result<TenantRestore
     if input.starts_with(&target) || target.starts_with(&input) {
         return Err("backup input and restore target must be disjoint".to_owned());
     }
-    let checksums = verify_backup(&input, tenant)?;
+    let (checksums, legacy) = verify_backup(&input, tenant)?;
+    let files = || store_files().filter(|path| !legacy || *path != STORE_IDENTITY);
     let stage = ArtifactStage::create(&target)?;
-    copy_store_files(&input.join(POCKET_STORE_DIR), stage.path())?;
-    for relative in store_files() {
+    copy_store_files(&input.join(POCKET_STORE_DIR), stage.path(), files())?;
+    for relative in files() {
         let manifest_path = format!("{POCKET_STORE_DIR}/{relative}");
         let entry = checksums
             .files
@@ -220,7 +224,7 @@ pub fn restore_tenant(request: TenantRestoreRequest<'_>) -> Result<TenantRestore
         offline.configs.host().tracing().clone(),
     );
     let _authority =
-        TenantStoreAuthority::for_offline(&restored).map_err(|error| error.to_string())?;
+        TenantStoreAuthority::for_restore(&restored, legacy).map_err(|error| error.to_string())?;
     let mut runtime = RelayRuntime::open(config).map_err(|error| error.to_string())?;
     {
         let store = runtime.relay().store_handle();
@@ -246,7 +250,7 @@ pub fn restore_tenant(request: TenantRestoreRequest<'_>) -> Result<TenantRestore
         tenant_id: tenant.tenant_id().as_str().to_owned(),
         input_path: input.display().to_string(),
         target_data_dir: target.display().to_string(),
-        restored_file_count: store_files().count(),
+        restored_file_count: files().count(),
     })
 }
 
@@ -375,7 +379,11 @@ fn store_files() -> impl Iterator<Item = &'static str> {
     PERSISTENT_POCKET_FILES.into_iter().chain([STORE_IDENTITY])
 }
 
-fn copy_store_files(source: &Path, target: &Path) -> Result<(), String> {
+fn copy_store_files(
+    source: &Path,
+    target: &Path,
+    files: impl Iterator<Item = &'static str>,
+) -> Result<(), String> {
     let source_indexes = source.join("lmdb");
     if !fs::symlink_metadata(&source_indexes).is_ok_and(|metadata| metadata.is_dir()) {
         return Err(format!(
@@ -384,7 +392,7 @@ fn copy_store_files(source: &Path, target: &Path) -> Result<(), String> {
         ));
     }
     fs::create_dir_all(target.join("lmdb")).map_err(|error| error.to_string())?;
-    for relative in store_files() {
+    for relative in files {
         let input = source.join(relative);
         let output = target.join(relative);
         require_regular_file(&input)?;
@@ -405,18 +413,25 @@ fn require_regular_file(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn verify_backup(input: &Path, tenant: &TenantRuntimeConfig) -> Result<ChecksumManifest, String> {
+fn verify_backup(
+    input: &Path,
+    tenant: &TenantRuntimeConfig,
+) -> Result<(ChecksumManifest, bool), String> {
     if !fs::symlink_metadata(input).is_ok_and(|metadata| metadata.is_dir()) {
         return Err("backup path must be a real directory".to_owned());
     }
     let manifest_path = input.join(BACKUP_MANIFEST);
     require_bounded_manifest(&manifest_path)?;
     let manifest = read_backup_manifest(&manifest_path)?;
-    if manifest.schema != BACKUP_SCHEMA
+    let legacy = manifest.schema == LEGACY_BACKUP_SCHEMA;
+    if (!legacy && manifest.schema != BACKUP_SCHEMA)
         || manifest.tangle_spec_version != TANGLE_SPEC_VERSION
         || manifest.tangle_version.is_empty()
     {
         return Err("unsupported backup version".to_owned());
+    }
+    if legacy && manifest.source.relay_self_pubkey.is_none() {
+        return Err("v1 backup has no relay identity; recover offline with the original relay and adopt a verified independent copy".to_owned());
     }
     if manifest.source != tenant_manifest_source(tenant) {
         return Err("backup tenant identity does not match the requested tenant".to_owned());
@@ -436,9 +451,18 @@ fn verify_backup(input: &Path, tenant: &TenantRuntimeConfig) -> Result<ChecksumM
     }
     let expected = read_checksum_manifest(&checksum_path)?;
     let mut names = store_files()
+        .filter(|path| !legacy || *path != STORE_IDENTITY)
         .map(|path| format!("{POCKET_STORE_DIR}/{path}"))
         .collect::<Vec<_>>();
     names.push(REDACTED_TENANT_CONFIG.to_owned());
+    if legacy
+        && expected
+            .files
+            .iter()
+            .any(|file| file.path == LEGACY_POCKET_LOCK)
+    {
+        names.push(LEGACY_POCKET_LOCK.to_owned());
+    }
     names.sort();
     let mut checksums = expected.files.iter().collect::<Vec<_>>();
     checksums.sort_by_key(|file| &file.path);
@@ -453,7 +477,7 @@ fn verify_backup(input: &Path, tenant: &TenantRuntimeConfig) -> Result<ChecksumM
     if actual.iter().ne(checksums) {
         return Err("backup checksum mismatch or unexpected payload".to_owned());
     }
-    Ok(expected)
+    Ok((expected, legacy))
 }
 
 fn require_bounded_manifest(path: &Path) -> Result<(), String> {
@@ -674,6 +698,83 @@ mod tests {
     }
 
     #[test]
+    fn restore_binds_a_v1_snapshot_only_when_its_recorded_identity_matches() {
+        let fixture = BackupFixture::new("backup-v1-restore");
+        fixture.write_config();
+        fixture.store_event("legacy note", 1_714_300_025);
+        let config_path = fixture.host_config.to_str().expect("config");
+        let input = fixture.backup_dir.to_str().expect("backup");
+        backup_tenant(TenantBackupRequest {
+            config_path,
+            tenant_id: "alpha",
+            output: input,
+            include_secrets: false,
+        })
+        .expect("backup");
+
+        let manifest_path = fixture.backup_dir.join(BACKUP_MANIFEST);
+        let checksum_path = fixture.backup_dir.join(CHECKSUM_MANIFEST);
+        let mut manifest = super::read_backup_manifest(&manifest_path).expect("manifest");
+        std::fs::remove_file(
+            fixture
+                .backup_dir
+                .join("pocket_store")
+                .join(super::STORE_IDENTITY),
+        )
+        .expect("v1 did not persist a store identity");
+        std::fs::remove_file(&manifest_path).expect("replace manifest");
+        std::fs::remove_file(&checksum_path).expect("replace checksums");
+        std::fs::write(
+            fixture.backup_dir.join(super::LEGACY_POCKET_LOCK),
+            b"old lock",
+        )
+        .expect("v1 copied transient LMDB lock files");
+        let checksums = super::ChecksumManifest {
+            schema: super::CHECKSUM_SCHEMA.to_owned(),
+            algorithm: "sha256".to_owned(),
+            files: super::collect_checksums(&fixture.backup_dir).expect("v1 checksums"),
+        };
+        super::write_json_file(&checksum_path, &checksums).expect("checksums");
+        manifest.schema = super::LEGACY_BACKUP_SCHEMA.to_owned();
+        manifest.checksum_manifest_sha256 =
+            super::file_sha256_hex(&checksum_path).expect("digest").0;
+        manifest.checksum_file_count = checksums.files.len();
+
+        let request = TenantRestoreRequest {
+            config_path,
+            tenant_id: "alpha",
+            input,
+            target_data_dir: fixture.restore_dir.to_str().expect("restore"),
+        };
+        let relay_key = manifest.source.relay_self_pubkey.take();
+        super::write_json_file(&manifest_path, &manifest).expect("keyless v1 manifest");
+        assert!(
+            restore_tenant(request)
+                .expect_err("missing key")
+                .contains("v1 backup has no relay identity")
+        );
+        assert!(!fixture.restore_dir.exists());
+        std::fs::remove_file(&manifest_path).expect("replace keyless manifest");
+        manifest.source.relay_self_pubkey = relay_key;
+        super::write_json_file(&manifest_path, &manifest).expect("v1 manifest");
+
+        restore_tenant(request).expect("restore v1");
+        let mut tenant = super::load_selected_tenant_config(config_path, "alpha").expect("tenant");
+        tenant
+            .set_store_path(std::fs::canonicalize(&fixture.restore_dir).expect("path"))
+            .expect("store path");
+        let authority =
+            super::TenantStoreAuthority::for_offline(&tenant).expect("restored store identity");
+        let restored = PocketStoreHandle::open(tenant.pocket_config()).expect("restored store");
+        let events = restored.scan_events().expect("events");
+        assert_eq!(events.len(), 1);
+        assert_eq!(event_content(events[0].event()), "legacy note");
+        drop(restored);
+        drop(authority);
+        fixture.cleanup();
+    }
+
+    #[test]
     fn restore_refuses_non_empty_targets_and_corrupt_backup_files() {
         let fixture = BackupFixture::new("backup-corrupt");
         fixture.write_config();
@@ -711,6 +812,69 @@ mod tests {
         .expect_err("corrupt");
 
         assert!(corrupt_error.contains("backup checksum mismatch"));
+
+        fixture.cleanup();
+    }
+
+    #[test]
+    fn restore_rejects_malformed_bundles_and_unsafe_paths_without_creating_a_store() {
+        let fixture = BackupFixture::new("backup-rejected");
+        fixture.write_config();
+        fixture.store_event("alpha event", 1_714_300_041);
+        let config_path = fixture.host_config.to_str().expect("config");
+        let input = fixture.backup_dir.to_str().expect("backup");
+        backup_tenant(TenantBackupRequest {
+            config_path,
+            tenant_id: "alpha",
+            output: input,
+            include_secrets: false,
+        })
+        .expect("backup");
+
+        let restore = |input: &str, target: &Path| {
+            restore_tenant(TenantRestoreRequest {
+                config_path,
+                tenant_id: "alpha",
+                input,
+                target_data_dir: target.to_str().expect("restore path"),
+            })
+            .expect_err("restore must fail")
+        };
+        let overlapping = fixture.alpha_store.join("restore");
+        assert!(restore(input, &overlapping).contains("overlaps configured tenant store alpha"));
+        assert!(!overlapping.exists());
+        let nested = fixture.backup_dir.join("restore");
+        assert!(restore(input, &nested).contains("input and restore target must be disjoint"));
+        assert!(!nested.exists());
+        let traversal = fixture.backup_dir.join("../backup");
+        assert!(
+            restore(traversal.to_str().expect("input"), &fixture.restore_dir)
+                .contains("must not contain parent traversal")
+        );
+
+        let manifest = fixture.backup_dir.join(BACKUP_MANIFEST);
+        let original_manifest = std::fs::read(&manifest).expect("backup manifest");
+        std::fs::write(&manifest, b"{").expect("malformed manifest");
+        assert!(restore(input, &fixture.restore_dir).contains("backup manifest JSON is invalid"));
+        std::fs::write(&manifest, original_manifest).expect("repair fixture manifest");
+
+        let snapshot = fixture.backup_dir.join("pocket_store/event.map");
+        let payload = std::fs::read(&snapshot).expect("snapshot payload");
+        std::fs::remove_file(&snapshot).expect("omit required member");
+        assert!(restore(input, &fixture.restore_dir).contains("backup checksum mismatch"));
+        std::fs::write(&snapshot, payload).expect("replace required member");
+        std::fs::write(fixture.backup_dir.join("unexpected"), b"extra").expect("extra member");
+        assert!(restore(input, &fixture.restore_dir).contains("unexpected payload"));
+        assert!(!fixture.restore_dir.exists());
+        assert!(
+            std::fs::read_dir(&fixture.root)
+                .expect("test root")
+                .all(|entry| !entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(".stage-"))
+        );
 
         fixture.cleanup();
     }
