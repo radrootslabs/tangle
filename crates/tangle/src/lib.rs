@@ -330,6 +330,15 @@ pub fn require_target_data_dir(invocation: &TangleInvocation) -> Result<&str, Ta
 pub async fn run_with_config(
     config_path: &str,
 ) -> Result<tangle_runtime::server::TangleServeReport, String> {
+    #[cfg(unix)]
+    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+        .map_err(|error| format!("cannot watch SIGINT: {error}"))?;
+    #[cfg(unix)]
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .map_err(|error| format!("cannot watch SIGTERM: {error}"))?;
+    #[cfg(windows)]
+    let mut interrupt = tokio::signal::windows::ctrl_c()
+        .map_err(|error| format!("cannot watch Ctrl-C: {error}"))?;
     let config_set = tangle_runtime::load_tangle_host_runtime_config(config_path)
         .map_err(|error| error.to_string())?;
     tangle_runtime::logging::init_tangle_tracing(config_set.host().tracing())
@@ -341,11 +350,35 @@ pub async fn run_with_config(
         );
         tangle_runtime::logging::log_runtime_config_loaded(&config);
     }
-    let runtime = tangle_runtime::host::TangleHostRuntime::open(config_set)
-        .map_err(|error| error.to_string())?;
-    tangle_runtime::server::serve_until_shutdown(runtime)
-        .await
-        .map_err(|error| error.to_string())
+    let runtime = tokio::task::spawn_blocking(move || {
+        tangle_runtime::host::TangleHostRuntime::open(config_set)
+    })
+    .await
+    .map_err(|error| format!("cannot join Tangle startup: {error}"))?
+    .map_err(|error| error.to_string())?;
+    let shutdown = runtime.shutdown_signal().clone();
+    let serving = tangle_runtime::server::serve_until_shutdown(runtime);
+    tokio::pin!(serving);
+    let signal = async {
+        #[cfg(unix)]
+        tokio::select! {
+            _ = interrupt.recv() => {},
+            _ = terminate.recv() => {},
+        }
+        #[cfg(windows)]
+        let _ = interrupt.recv().await;
+        #[cfg(not(any(unix, windows)))]
+        std::future::pending::<()>().await;
+    };
+    let result = tokio::select! {
+        biased;
+        () = signal => {
+            shutdown.request_shutdown();
+            serving.await
+        },
+        result = &mut serving => result,
+    };
+    result.map_err(|error| error.to_string())
 }
 
 pub fn validate_config(config_path: &str) -> Result<(), String> {

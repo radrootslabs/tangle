@@ -254,6 +254,8 @@ fn tangle_run_starts_server_and_stays_alive_until_shutdown() {
 
     let output = child.stop().expect("stop child");
 
+    #[cfg(unix)]
+    assert!(output.status.success(), "SIGTERM must exit cleanly");
     assert!(output.stdout.is_empty());
     let stderr = String::from_utf8(output.stderr).expect("stderr utf8");
     assert!(stderr.contains(r#""event":"runtime_config_loaded""#));
@@ -283,6 +285,31 @@ impl TangleChild {
         self.child.as_mut().expect("child").try_wait()
     }
 
+    #[cfg(unix)]
+    fn stop(mut self) -> std::io::Result<Output> {
+        let child = self.child.as_mut().expect("child");
+        let signal = Command::new("kill")
+            .args(["-TERM", &child.id().to_string()])
+            .status()?;
+        if !signal.success() {
+            return Err(std::io::Error::other(
+                "could not send SIGTERM to Tangle child",
+            ));
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while child.try_wait()?.is_none() {
+            if Instant::now() >= deadline {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "Tangle SIGTERM exit",
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        self.child.take().expect("child").wait_with_output()
+    }
+
+    #[cfg(not(unix))]
     fn stop(mut self) -> std::io::Result<Output> {
         let mut child = self.child.take().expect("child");
         let kill_error = child.kill().err();

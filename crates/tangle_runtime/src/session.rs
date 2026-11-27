@@ -49,6 +49,7 @@ pub struct TangleWebSocketSession {
     events: TangleEventReceiver,
     projection: RelayProjectionContext,
     keepalive: Option<TangleWebSocketKeepaliveConfig>,
+    write_timeout: Option<Duration>,
 }
 
 static NEXT_TANGLE_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
@@ -59,6 +60,7 @@ pub struct TangleWebSocketSessionOptions {
     resource_limiter: Option<RelayResourceLimiter>,
     projection: RelayProjectionContext,
     keepalive: Option<TangleWebSocketKeepaliveConfig>,
+    write_timeout: Option<Duration>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,6 +133,11 @@ impl TangleWebSocketSessionOptions {
 
     pub fn with_keepalive(mut self, keepalive: Option<TangleWebSocketKeepaliveConfig>) -> Self {
         self.keepalive = keepalive;
+        self
+    }
+
+    pub(crate) fn with_write_timeout(mut self, write_timeout: Duration) -> Self {
+        self.write_timeout = Some(write_timeout);
         self
     }
 }
@@ -211,6 +218,11 @@ impl TangleWebSocketSession {
             events,
             projection: options.projection,
             keepalive: options.keepalive,
+            write_timeout: options.write_timeout.or_else(|| {
+                options
+                    .keepalive
+                    .map(TangleWebSocketKeepaliveConfig::write_timeout)
+            }),
         })
     }
 
@@ -612,8 +624,8 @@ impl TangleWebSocketSession {
     }
 
     async fn send_socket_message(&self, socket: &mut WebSocket, message: Message) -> bool {
-        match self.keepalive {
-            Some(config) => timeout(config.write_timeout(), socket.send(message))
+        match self.write_timeout {
+            Some(write_timeout) => timeout(write_timeout, socket.send(message))
                 .await
                 .is_ok_and(|result| result.is_ok()),
             None => socket.send(message).await.is_ok(),

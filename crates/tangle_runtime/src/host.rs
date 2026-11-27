@@ -106,9 +106,20 @@ impl TangleHostRuntime {
 
     pub async fn shutdown(&self) -> Result<TangleHostShutdownReport, BaseRelayError> {
         self.shutdown.request_shutdown();
+        self.resources.wait_for_connections().await;
         let mut closed_subscriptions = 0;
+        let mut failures = Vec::new();
         for tenant in self.registry.active_tenants() {
-            closed_subscriptions += tenant.runtime().shutdown().await?.closed_subscriptions();
+            match tenant.runtime().shutdown().await {
+                Ok(report) => closed_subscriptions += report.closed_subscriptions(),
+                Err(error) => failures.push(format!("tenant `{}`: {error}", tenant.tenant_id())),
+            }
+        }
+        if !failures.is_empty() {
+            return Err(BaseRelayError::error(format!(
+                "failed to sync tenant stores during shutdown: {}",
+                failures.join(", ")
+            )));
         }
         Ok(TangleHostShutdownReport::new(
             self.registry.active_tenant_count(),
@@ -310,15 +321,68 @@ pub struct TenantRegistry {
 
 impl TenantRegistry {
     pub fn open(config: &TangleHostRuntimeConfigSet) -> Result<Self, BaseRelayError> {
-        let mut entries = Vec::new();
+        Self::open_with(config, |tenant| open_tenant_runtime(config, tenant))
+    }
+
+    fn open_with(
+        config: &TangleHostRuntimeConfigSet,
+        open: impl Fn(&TenantRuntimeConfig) -> Result<RelayRuntime, BaseRelayError> + Sync,
+    ) -> Result<Self, BaseRelayError> {
         let concurrency = config.host().limits().tenant_startup_concurrency();
-        let active_tenants = config.active_tenants().cloned().collect::<Vec<_>>();
+        let active_tenants = config.active_tenants().collect::<Vec<_>>();
+        let mut opened = Vec::with_capacity(active_tenants.len());
         for chunk in active_tenants.chunks(concurrency) {
-            for tenant in chunk {
-                entries.push(open_tenant_runtime(config, tenant)?);
+            let mut failures = Vec::new();
+            std::thread::scope(|scope| {
+                let workers = chunk
+                    .iter()
+                    .map(|&tenant| {
+                        let open = &open;
+                        let worker =
+                            std::thread::Builder::new().spawn_scoped(scope, move || open(tenant));
+                        (tenant, worker)
+                    })
+                    .collect::<Vec<_>>();
+                for (tenant, worker) in workers {
+                    let outcome = worker
+                        .map_err(|error| {
+                            BaseRelayError::error(format!("cannot start worker: {error}"))
+                        })
+                        .and_then(|worker| {
+                            worker
+                                .join()
+                                .map_err(|_| BaseRelayError::error("startup worker panicked"))
+                        })
+                        .and_then(|result| result);
+                    match outcome {
+                        Ok(runtime) => opened.push((tenant, runtime)),
+                        Err(error) => failures.push(format!(
+                            "failed to open active tenant `{}`: {error}",
+                            tenant.tenant_id()
+                        )),
+                    }
+                }
+            });
+            if !failures.is_empty() {
+                for (tenant, runtime) in &mut opened {
+                    if let Err(error) = runtime.shutdown() {
+                        failures.push(format!(
+                            "failed to sync tenant `{}` after startup failure: {error}",
+                            tenant.tenant_id()
+                        ));
+                    }
+                }
+                return Err(BaseRelayError::error(failures.join(", ")));
             }
         }
-        Self::new(entries)
+        Self::new(
+            opened
+                .into_iter()
+                .map(|(tenant, runtime)| {
+                    TenantRuntimeEntry::new(tenant.clone(), RelayRuntimeHandle::new(runtime))
+                })
+                .collect(),
+        )
     }
 
     pub fn new(entries: Vec<TenantRuntimeEntry>) -> Result<Self, BaseRelayError> {
@@ -425,20 +489,10 @@ pub enum HostResolutionError {
 fn open_tenant_runtime(
     config: &TangleHostRuntimeConfigSet,
     tenant: &TenantRuntimeConfig,
-) -> Result<TenantRuntimeEntry, BaseRelayError> {
+) -> Result<RelayRuntime, BaseRelayError> {
     let runtime_config = tenant
         .to_base_relay_runtime_config(config.host().listen_addr(), config.host().tracing().clone());
-    let runtime = RelayRuntime::open(runtime_config).map_err(|error| {
-        BaseRelayError::error(format!(
-            "failed to open active tenant `{}`: {}",
-            tenant.tenant_id(),
-            error.prefixed_message()
-        ))
-    })?;
-    Ok(TenantRuntimeEntry::new(
-        tenant.clone(),
-        RelayRuntimeHandle::new(runtime),
-    ))
+    RelayRuntime::open(runtime_config)
 }
 
 fn registry_ready(active_tenant_count: usize) -> BaseRelayReadinessCheckStatus {
@@ -578,6 +632,50 @@ mod tests {
     }
 
     #[test]
+    fn tenant_startup_opens_concurrently_without_exceeding_configured_limit() {
+        use std::{
+            sync::{Condvar, Mutex},
+            time::Duration,
+        };
+        let root = temp_root("bounded-startup");
+        let config = config_set(
+            &root,
+            vec![
+                tenant_config(&root, "alpha", "alpha", "alpha.relay.test", false, 9),
+                tenant_config(&root, "beta", "beta", "beta.relay.test", false, 10),
+                tenant_config(&root, "gamma", "gamma", "gamma.relay.test", false, 11),
+            ],
+        );
+        let attempts = Mutex::new((0, 0, 0));
+        let both_starting = Condvar::new();
+        let registry = super::TenantRegistry::open_with(&config, |tenant| {
+            let mut state = attempts.lock().expect("startup counters");
+            state.0 += 1;
+            state.1 += 1;
+            state.2 = state.2.max(state.1);
+            both_starting.notify_all();
+            if tenant.tenant_id().as_str() != "gamma" {
+                let (counter, deadline) = both_starting
+                    .wait_timeout_while(state, Duration::from_secs(2), |state| state.0 < 2)
+                    .expect("other open started");
+                assert!(!deadline.timed_out(), "startup opens must overlap");
+                state = counter;
+            } else {
+                assert_eq!(state.1, 1, "the next batch waits for both workers");
+            }
+            drop(state);
+            let result = super::open_tenant_runtime(&config, tenant);
+            attempts.lock().expect("startup counters").1 -= 1;
+            result
+        })
+        .expect("concurrent open");
+        assert_eq!(*attempts.lock().expect("startup counters"), (3, 0, 2));
+        assert_eq!(registry.active_tenant_count(), 3);
+        drop(registry);
+        fs::remove_dir_all(root).expect("remove stores");
+    }
+
+    #[test]
     fn inactive_tenants_validate_without_serving_or_storage() {
         let root = temp_root("inactive-tenant");
         let _ = fs::remove_dir_all(&root);
@@ -626,21 +724,29 @@ mod tests {
         fs::create_dir_all(&root).expect("root");
         let config = config_set(
             &root,
-            vec![tenant_config_with_pocket_path(
-                &root,
-                "broken",
-                "broken_schema",
-                "broken.relay.test",
-                false,
-                9,
-                root.join("broken-pocket"),
-            )],
+            vec![
+                tenant_config_with_pocket_path(
+                    &root,
+                    "broken",
+                    "broken_schema",
+                    "broken.relay.test",
+                    false,
+                    9,
+                    root.join("broken-pocket"),
+                ),
+                tenant_config(&root, "sibling", "sibling", "sibling.relay.test", false, 10),
+                tenant_config(&root, "later", "later", "later.relay.test", false, 11),
+            ],
         );
+        let sibling = config.tenants()[1].pocket_config().clone();
         fs::write(root.join("broken-pocket"), "not a directory").expect("file");
 
         let error = TangleHostRuntime::open(config).expect_err("open failure");
         assert!(error.message().contains("failed to open active tenant"));
         assert!(error.message().contains("broken"));
+        assert!(sibling.data_directory().is_dir());
+        assert!(!root.join("later/pocket").exists());
+        assert!(tangle_store_pocket::PocketStoreHandle::open(&sibling).is_ok());
 
         let _ = fs::remove_dir_all(root);
     }

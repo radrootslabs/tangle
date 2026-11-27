@@ -756,9 +756,18 @@ impl BaseRelay {
         groups: &GroupRuntimeConfig,
         query: PocketQueryConfig,
     ) -> Result<Self, BaseRelayError> {
-        let groups = GroupServiceHandle::from_config(&store, groups)?;
-        let subscriptions =
-            LiveSubscriptionSet::new(limits.max_pending_events(), limits.max_subscriptions())?;
+        let initialise = || {
+            let subscriptions =
+                LiveSubscriptionSet::new(limits.max_pending_events(), limits.max_subscriptions())?;
+            let groups = GroupServiceHandle::from_config(&store, groups)?;
+            Ok::<_, BaseRelayError>((subscriptions, groups))
+        };
+        let (subscriptions, groups) = initialise().map_err(|error| match store.sync() {
+            Ok(()) => error,
+            Err(sync_error) => BaseRelayError::error(format!(
+                "{error}; failed to sync store after initialization failure: {sync_error}"
+            )),
+        })?;
         let readiness = BaseRelayReadinessState::runtime_ready_before_bind();
         Ok(Self {
             store,

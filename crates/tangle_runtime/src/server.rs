@@ -6,7 +6,7 @@ use crate::{
     logging,
     nip11::{BaseRelayInfoConfig, BaseRelayInfoDocument, base_relay_info_response},
     ops::BaseRelayReadinessCheckStatus,
-    session::TangleWebSocketSession,
+    session::{TangleWebSocketSession, TangleWebSocketSessionOptions},
 };
 use axum::{
     Json, Router,
@@ -19,7 +19,10 @@ use axum::{
 };
 use http::{HeaderMap, StatusCode};
 use std::net::SocketAddr;
+use std::time::Duration;
 use tokio::net::TcpListener;
+
+const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TangleServeReport {
@@ -47,9 +50,21 @@ impl TangleServeReport {
 pub async fn serve_until_shutdown(
     runtime: TangleHostRuntime,
 ) -> Result<TangleServeReport, BaseRelayError> {
-    let listener = TcpListener::bind(runtime.config().host().listen_addr())
-        .await
-        .map_err(|error| BaseRelayError::error(error.to_string()))?;
+    let address = runtime.config().host().listen_addr();
+    if runtime.shutdown_signal().requested() {
+        let shutdown = runtime.shutdown().await?;
+        return Ok(TangleServeReport::new(
+            address,
+            shutdown.closed_subscriptions(),
+        ));
+    }
+    if let Err(error) = ready_before_bind(&runtime) {
+        return shutdown_after_server_failure(&runtime, error).await;
+    }
+    let listener = match TcpListener::bind(address).await {
+        Ok(listener) => listener,
+        Err(error) => return shutdown_after_server_failure(&runtime, error).await,
+    };
     serve_listener_until_shutdown(runtime, listener).await
 }
 
@@ -57,9 +72,14 @@ pub async fn serve_listener_until_shutdown(
     runtime: TangleHostRuntime,
     listener: TcpListener,
 ) -> Result<TangleServeReport, BaseRelayError> {
-    let listen_addr = listener
-        .local_addr()
-        .map_err(|error| BaseRelayError::error(error.to_string()))?;
+    let listen_addr = match listener.local_addr() {
+        Ok(address) => address,
+        Err(error) => return shutdown_after_server_failure(&runtime, error).await,
+    };
+    if let Err(error) = ready_before_bind(&runtime) {
+        drop(listener);
+        return shutdown_after_server_failure(&runtime, error).await;
+    }
     for tenant in runtime.registry().active_tenants() {
         tenant
             .runtime()
@@ -70,7 +90,7 @@ pub async fn serve_listener_until_shutdown(
     let router = tangle_http_router(runtime.clone());
     let mut shutdown = shutdown_signal.subscribe();
     logging::log_server_listening(listen_addr, "tangle-host");
-    axum::serve(
+    let served = axum::serve(
         listener,
         router.into_make_service_with_connect_info::<SocketAddr>(),
     )
@@ -84,14 +104,45 @@ pub async fn serve_listener_until_shutdown(
             }
         }
     })
-    .await
-    .map_err(|error| BaseRelayError::error(error.to_string()))?;
+    .await;
+    if let Err(error) = served {
+        return shutdown_after_server_failure(&runtime, error).await;
+    }
     let shutdown = runtime.shutdown().await?;
     logging::log_server_shutdown(listen_addr, shutdown.closed_subscriptions());
     Ok(TangleServeReport::new(
         listen_addr,
         shutdown.closed_subscriptions(),
     ))
+}
+
+fn ready_before_bind(runtime: &TangleHostRuntime) -> Result<(), BaseRelayError> {
+    for tenant in runtime.registry().active_tenants() {
+        if !tenant
+            .runtime()
+            .readiness_handle()
+            .snapshot()
+            .with_server_bind(BaseRelayReadinessCheckStatus::Ready)
+            .is_ready()
+        {
+            return Err(BaseRelayError::error(format!(
+                "tenant `{}` failed listener readiness",
+                tenant.tenant_id()
+            )));
+        }
+    }
+    Ok(())
+}
+
+async fn shutdown_after_server_failure(
+    runtime: &TangleHostRuntime,
+    cause: impl std::fmt::Display,
+) -> Result<TangleServeReport, BaseRelayError> {
+    let error = match runtime.shutdown().await {
+        Ok(_) => cause.to_string(),
+        Err(sync_error) => format!("{cause}; shutdown cleanup failed: {sync_error}"),
+    };
+    Err(BaseRelayError::error(error))
 }
 
 pub fn tangle_http_router(runtime: TangleHostRuntime) -> Router {
@@ -120,6 +171,9 @@ async fn tangle_root(
     };
     match websocket {
         Ok(websocket) => {
+            if state.runtime.shutdown_signal().requested() {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
             let connection = match state.runtime.resources().try_open_connection() {
                 Ok(connection) => connection,
                 Err(error) => {
@@ -127,16 +181,21 @@ async fn tangle_root(
                         .into_response();
                 }
             };
+            if state.runtime.shutdown_signal().requested() {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
             let tenant_runtime = tenant.runtime().clone();
             let session = match tenant_runtime.auth_state().await {
-                Ok(auth) => TangleWebSocketSession::new_with_peer_and_resources(
+                Ok(auth) => TangleWebSocketSession::new_with_options(
                     tenant_runtime.limits(),
                     state.runtime.shutdown_signal().subscribe(),
                     tenant_runtime.clone(),
                     auth,
                     tenant_runtime.subscribe_events().await,
-                    Some(peer_addr.ip()),
-                    Some(state.runtime.resources()),
+                    TangleWebSocketSessionOptions::new()
+                        .with_peer_ip(Some(peer_addr.ip()))
+                        .with_resource_limiter(Some(state.runtime.resources()))
+                        .with_write_timeout(SOCKET_WRITE_TIMEOUT),
                 ),
                 Err(error) => Err(error),
             };
@@ -361,6 +420,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn listener_bind_failure_requests_host_shutdown() {
+        let root = temp_root("listener-bind-failure");
+        let occupied = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("occupied listener");
+        let mut host = host_config_value();
+        host["listen_addr"] = json!(occupied.local_addr().expect("listener address").to_string());
+        let tenant = tenant_config_value(
+            &root,
+            TenantConfigFixture {
+                tenant_id: "alpha",
+                tenant_schema: "alpha",
+                host: "alpha.relay.test",
+                relay_url: "wss://alpha.relay.test",
+                name: "Alpha",
+                inactive: false,
+                relay_secret_byte: 0x77,
+            },
+        );
+        let runtime = host_runtime_from_tenants_with_host(host, vec![tenant]);
+        let signal = runtime.shutdown_signal().clone();
+        assert!(serve_until_shutdown(runtime).await.is_err());
+        assert!(signal.requested());
+        std::fs::remove_dir_all(root).expect("remove fixture");
+    }
+
+    #[tokio::test]
     async fn serve_until_shutdown_accepts_websocket_upgrade() {
         let root = temp_root("websocket-upgrade");
         let _ = std::fs::remove_dir_all(&root);
@@ -408,6 +494,7 @@ mod tests {
         let shutdown = runtime.shutdown_signal().clone();
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
         let address = listener.local_addr().expect("address");
+        let resources = runtime.resources();
         let task = tokio::spawn(super::serve_listener_until_shutdown(runtime, listener));
         let mut request = format!("ws://{address}/")
             .into_client_request()
@@ -426,6 +513,7 @@ mod tests {
 
         assert_eq!(response.status(), http::StatusCode::SWITCHING_PROTOCOLS);
         let _ = read_auth_challenge(&mut socket).await;
+        assert_eq!(resources.active_connections(), 1);
 
         shutdown.request_shutdown();
 
@@ -442,6 +530,8 @@ mod tests {
             .expect("task")
             .expect("serve");
         assert_eq!(report.listen_addr(), address);
+        assert_eq!(resources.active_connections(), 0);
+        assert_eq!(resources.active_subscriptions(), 0);
         let _ = std::fs::remove_dir_all(root);
     }
 

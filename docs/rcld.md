@@ -179,6 +179,19 @@ standalone functional acceptance, independent conformance, and target capacity.
   Draft 2020-12 schemas accepted the checked-in examples. Standalone config
   validation and redacted inspection passed against those examples.
 
+### TANGLE-02 lifecycle evidence
+
+- Active tenants open in bounded batches. Settings and readiness are checked
+  before serving. Failed open, bind, or serve paths attempt to sync every
+  opened store, with errors collected per tenant.
+- The standalone process uses the same shutdown path for SIGINT and SIGTERM
+  on Unix and Ctrl-C on Windows. WebSocket admission stops during drain. The
+  host waits for connection permits to be released before syncing the stores.
+- Routed format, locked all-target workspace check, strict Clippy and 286
+  `tangle` and `tangle_runtime` tests passed on macOS. The tests witnessed
+  concurrent opens at the configured cap, sibling cleanup after startup failure,
+  listener bind failure, WebSocket drain, and a clean binary exit on SIGTERM.
+
 ## Handoff step disposition
 
 `Reuse` identifies current code or tests to preserve and requalify.

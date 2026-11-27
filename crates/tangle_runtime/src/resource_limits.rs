@@ -5,6 +5,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
+use tokio::sync::Notify;
 
 #[derive(Debug, Clone)]
 pub struct RelayResourceLimiter {
@@ -17,6 +18,7 @@ struct RelayResourceLimiterInner {
     max_subscriptions: usize,
     active_connections: AtomicUsize,
     active_subscriptions: AtomicUsize,
+    connections_drained: Notify,
 }
 
 impl RelayResourceLimiter {
@@ -27,6 +29,7 @@ impl RelayResourceLimiter {
                 max_subscriptions,
                 active_connections: AtomicUsize::new(0),
                 active_subscriptions: AtomicUsize::new(0),
+                connections_drained: Notify::new(),
             }),
         }
     }
@@ -67,7 +70,19 @@ impl RelayResourceLimiter {
     }
 
     pub fn active_connections(&self) -> usize {
-        self.inner.active_connections.load(Ordering::Relaxed)
+        self.inner.active_connections.load(Ordering::Acquire)
+    }
+
+    pub(crate) async fn wait_for_connections(&self) {
+        loop {
+            let drained = self.inner.connections_drained.notified();
+            tokio::pin!(drained);
+            drained.as_mut().enable();
+            if self.active_connections() == 0 {
+                return;
+            }
+            drained.await;
+        }
     }
 
     pub fn active_subscriptions(&self) -> usize {
@@ -96,9 +111,13 @@ impl RelayConnectionPermit {
 
     fn release_inner(&mut self) {
         if !self.released {
-            self.resources
+            let previous = self
+                .resources
                 .active_connections
-                .fetch_sub(1, Ordering::Relaxed);
+                .fetch_sub(1, Ordering::AcqRel);
+            if previous == 1 {
+                self.resources.connections_drained.notify_waiters();
+            }
             self.released = true;
         }
     }
