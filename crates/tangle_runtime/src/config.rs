@@ -874,6 +874,18 @@ struct BaseRelayRuntimeConfigDocument {
     observability: BaseRelayObservabilityConfigDocument,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EmbeddedRelayConfig {
+    pocket: BaseRelayPocketConfigDocument,
+    groups: serde_json::Value,
+    auth: BaseRelayAuthConfigDocument,
+    limits: BaseRelayRuntimeLimitsDocument,
+    rate_limits: BaseRelayRateLimitsDocument,
+    #[serde(default)]
+    observability: BaseRelayObservabilityConfigDocument,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BaseRelayServerConfigDocument {
@@ -1152,41 +1164,64 @@ pub fn parse_base_relay_runtime_config_json(
         .map_err(|error| {
             BaseRelayError::invalid(format!("server.listen_addr is invalid: {error}"))
         })?;
-    let pocket_document = document.pocket;
-    let pocket = PocketStoreConfig::new(
-        PathBuf::from(pocket_document.data_directory),
-        match pocket_document.sync_policy {
-            BaseRelayPocketSyncPolicyDocument::FlushOnWrite => PocketSyncPolicy::FlushOnWrite,
-            BaseRelayPocketSyncPolicyDocument::FlushOnShutdown => PocketSyncPolicy::FlushOnShutdown,
+    BaseRelayRuntimeConfig::from_embedded_config(
+        listen_addr,
+        document.server.relay_url,
+        EmbeddedRelayConfig {
+            pocket: document.pocket,
+            groups: document.groups,
+            auth: document.auth,
+            limits: document.limits,
+            rate_limits: document.rate_limits,
+            observability: document.observability,
         },
     )
-    .map_err(|error| BaseRelayError::invalid(error.to_string()))?;
-    let groups_raw = serde_json::to_string(&document.groups).map_err(|error| {
-        BaseRelayError::invalid(format!("groups config JSON is invalid: {error}"))
-    })?;
-    let groups = tangle_groups::parse_group_runtime_config_json(&groups_raw)
+}
+
+impl BaseRelayRuntimeConfig {
+    pub fn from_embedded_config(
+        listen_addr: SocketAddr,
+        relay_url: String,
+        document: EmbeddedRelayConfig,
+    ) -> Result<Self, BaseRelayError> {
+        let pocket_document = document.pocket;
+        let pocket = PocketStoreConfig::new(
+            PathBuf::from(pocket_document.data_directory),
+            match pocket_document.sync_policy {
+                BaseRelayPocketSyncPolicyDocument::FlushOnWrite => PocketSyncPolicy::FlushOnWrite,
+                BaseRelayPocketSyncPolicyDocument::FlushOnShutdown => {
+                    PocketSyncPolicy::FlushOnShutdown
+                }
+            },
+        )
         .map_err(|error| BaseRelayError::invalid(error.to_string()))?;
-    let limits = BaseRelayRuntimeLimitsConfig::from_document(document.limits)?;
-    let pocket_query = pocket_query_config_from_document(pocket_document.query, limits)?;
-    let rate_limits = base_relay_rate_limits_from_document(document.rate_limits)?;
-    if document.auth.created_at_skew_seconds == 0 {
-        return Err(BaseRelayError::invalid(
-            "auth.created_at_skew_seconds must be greater than zero",
-        ));
+        let groups_raw = serde_json::to_string(&document.groups).map_err(|error| {
+            BaseRelayError::invalid(format!("groups config JSON is invalid: {error}"))
+        })?;
+        let groups = tangle_groups::parse_group_runtime_config_json(&groups_raw)
+            .map_err(|error| BaseRelayError::invalid(error.to_string()))?;
+        let limits = BaseRelayRuntimeLimitsConfig::from_document(document.limits)?;
+        let pocket_query = pocket_query_config_from_document(pocket_document.query, limits)?;
+        let rate_limits = base_relay_rate_limits_from_document(document.rate_limits)?;
+        if document.auth.created_at_skew_seconds == 0 {
+            return Err(BaseRelayError::invalid(
+                "auth.created_at_skew_seconds must be greater than zero",
+            ));
+        }
+        let tracing = base_relay_tracing_config_from_document(document.observability.tracing)?;
+        Ok(BaseRelayRuntimeConfig {
+            listen_addr,
+            relay_url,
+            pocket,
+            pocket_query,
+            groups,
+            auth_ttl_seconds: document.auth.challenge_ttl_seconds,
+            auth_created_at_skew_seconds: document.auth.created_at_skew_seconds,
+            limits,
+            rate_limits,
+            tracing,
+        })
     }
-    let tracing = base_relay_tracing_config_from_document(document.observability.tracing)?;
-    Ok(BaseRelayRuntimeConfig {
-        listen_addr,
-        relay_url: document.server.relay_url,
-        pocket,
-        pocket_query,
-        groups,
-        auth_ttl_seconds: document.auth.challenge_ttl_seconds,
-        auth_created_at_skew_seconds: document.auth.created_at_skew_seconds,
-        limits,
-        rate_limits,
-        tracing,
-    })
 }
 
 fn pocket_query_config_from_document(
@@ -1820,6 +1855,27 @@ mod tests {
         let mut value = second_tenant_value();
         value["inactive"] = json!(true);
         tenant_from_value(value)
+    }
+
+    #[test]
+    fn embedded_config_matches_the_compatibility_parser() {
+        let raw = include_str!("../../../config/tangle.example.json");
+        let mut body: serde_json::Value = serde_json::from_str(raw).expect("relay config");
+        let body_fields = body.as_object_mut().expect("relay config object");
+        assert!(body_fields.remove("server").is_some());
+        let embedded = serde_json::from_value::<super::EmbeddedRelayConfig>(body)
+            .expect("embedded relay config");
+        let config = super::BaseRelayRuntimeConfig::from_embedded_config(
+            "0.0.0.0:7000".parse().expect("listen address"),
+            "wss://relay.radroots.test".to_owned(),
+            embedded,
+        )
+        .expect("runtime config");
+        assert_eq!(
+            config,
+            parse_base_relay_runtime_config_json(raw).expect("legacy")
+        );
+        assert!(serde_json::from_str::<super::EmbeddedRelayConfig>(raw).is_err());
     }
 
     #[test]
