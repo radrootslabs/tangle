@@ -11,7 +11,7 @@ use crate::{
 use axum::{
     Json, Router,
     extract::{
-        ConnectInfo, State,
+        ConnectInfo, OriginalUri, State,
         ws::{WebSocketUpgrade, rejection::WebSocketUpgradeRejection},
     },
     response::{IntoResponse, Response},
@@ -162,10 +162,11 @@ struct TangleHttpState {
 async fn tangle_root(
     State(state): State<TangleHttpState>,
     ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    OriginalUri(uri): OriginalUri,
     websocket: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
     headers: HeaderMap,
 ) -> Response {
-    let tenant = match state.runtime.tenant_for_request(&headers, peer_addr) {
+    let tenant = match state.runtime.tenant_for_request(&headers, uri.authority()) {
         Ok(tenant) => tenant.clone(),
         Err(error) => return error.into_response(),
     };
@@ -884,6 +885,27 @@ mod tests {
         assert_eq!(missing.status(), http::StatusCode::BAD_REQUEST);
         assert_eq!(response_text(missing).await, "missing host");
 
+        for (uri, hosts) in [
+            ("/", vec!["alpha.relay.test", "beta.relay.test"]),
+            ("/", vec!["alpha.relay.test, beta.relay.test"]),
+            ("http://beta.relay.test/", vec!["alpha.relay.test"]),
+        ] {
+            let mut request = Request::builder()
+                .uri(uri)
+                .header(header::ACCEPT, "application/nostr+json")
+                .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 39_015))));
+            for host in hosts {
+                request = request.header(header::HOST, host);
+            }
+            let response = router
+                .clone()
+                .oneshot(request.body(Body::empty()).expect("request"))
+                .await
+                .expect("response");
+            assert_eq!(response.status(), http::StatusCode::BAD_REQUEST);
+            assert_eq!(response_text(response).await, "invalid host");
+        }
+
         for path in ["/healthz", "/readyz", "/metricsz"] {
             let legacy = router
                 .clone()
@@ -943,6 +965,12 @@ mod tests {
         )
         .expect("beta auth");
 
+        send_client_value(&mut socket, json!(["REQ", "auth-live", {"kinds": [22242]}])).await;
+        assert_eq!(
+            read_relay_value(&mut socket).await,
+            json!(["EOSE", "auth-live"])
+        );
+
         send_client_value(&mut socket, json!(["AUTH", event_to_value(&alpha_auth)])).await;
         assert_eq!(
             read_relay_value(&mut socket).await,
@@ -958,6 +986,20 @@ mod tests {
         assert_eq!(
             read_relay_value(&mut socket).await,
             json!(["OK", beta_auth.id().as_str(), true, ""])
+        );
+        send_client_value(
+            &mut socket,
+            json!(["COUNT", "auth-stored", {"ids": [alpha_auth.id().as_str(), beta_auth.id().as_str()]}]),
+        )
+        .await;
+        assert_eq!(
+            read_relay_value(&mut socket).await,
+            json!(["COUNT", "auth-stored", {"count": 0}])
+        );
+        assert!(
+            timeout(Duration::from_millis(100), socket.next())
+                .await
+                .is_err()
         );
 
         shutdown.request_shutdown();
@@ -1292,7 +1334,9 @@ mod tests {
             builder = builder.header(header::HOST, host);
         }
         if let Some(forwarded_host) = forwarded_host {
-            builder = builder.header("x-forwarded-host", forwarded_host);
+            builder = builder
+                .header("x-forwarded-host", forwarded_host)
+                .header("forwarded", format!("host={forwarded_host}"));
         }
         router
             .clone()

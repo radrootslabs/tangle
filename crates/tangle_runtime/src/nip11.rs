@@ -18,6 +18,7 @@ use tangle_protocol::PublicKeyHex;
 
 const ALWAYS_SUPPORTED_NIPS: [u16; 5] = [1, 11, 42, 45, 70];
 const GROUP_SUPPORTED_NIP: u16 = 29;
+const NIP11_MEDIA_TYPE: &str = "application/nostr+json";
 
 pub fn supported_nips_for_runtime(runtime: &BaseRelayRuntimeConfig) -> Vec<u16> {
     supported_nips_for_group_capability(runtime.groups().enabled())
@@ -214,9 +215,14 @@ async fn base_relay_info(
 }
 
 pub fn base_relay_info_response(document: BaseRelayInfoDocument, headers: HeaderMap) -> Response {
-    if !accepts_nostr_json(headers.get(header::ACCEPT)) {
+    let negotiation_headers = [
+        (header::VARY, HeaderValue::from_static("Accept")),
+        (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+    ];
+    if !accepts_nostr_json(&headers) {
         return (
             StatusCode::NOT_FOUND,
+            negotiation_headers,
             "relay information requires application/nostr+json",
         )
             .into_response();
@@ -226,7 +232,7 @@ pub fn base_relay_info_response(document: BaseRelayInfoDocument, headers: Header
         [
             (
                 header::CONTENT_TYPE,
-                HeaderValue::from_static("application/nostr+json"),
+                HeaderValue::from_static(NIP11_MEDIA_TYPE),
             ),
             (
                 header::ACCESS_CONTROL_ALLOW_ORIGIN,
@@ -241,6 +247,7 @@ pub fn base_relay_info_response(document: BaseRelayInfoDocument, headers: Header
                 HeaderValue::from_static("*"),
             ),
         ],
+        negotiation_headers,
         Json(document),
     )
         .into_response()
@@ -257,15 +264,33 @@ fn relay_self_from_groups(
         .map_err(BaseRelayError::invalid)
 }
 
-fn accepts_nostr_json(value: Option<&HeaderValue>) -> bool {
-    value
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| {
-            value.split(',').any(|item| {
-                let item = item.trim();
-                item == "*/*" || item.starts_with("application/nostr+json")
-            })
+fn accepts_nostr_json(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(header::ACCEPT)
+        .iter()
+        .filter_map(|header| header.to_str().ok())
+        .flat_map(|header| header.split(','))
+        .filter_map(|range| {
+            let mut parts = range.split(';');
+            let media_type = parts.next()?.trim();
+            let specificity = if media_type.eq_ignore_ascii_case(NIP11_MEDIA_TYPE) {
+                2
+            } else if media_type.eq_ignore_ascii_case("application/*") {
+                1
+            } else if media_type == "*/*" {
+                0
+            } else {
+                return None;
+            };
+            let quality = parts
+                .filter_map(|part| part.split_once('='))
+                .find(|(name, _)| name.trim().eq_ignore_ascii_case("q"))
+                .map(|(_, quality)| quality.trim().parse::<f32>());
+            let accepted = quality.is_none_or(|quality| quality.is_ok_and(|q| q > 0.0 && q <= 1.0));
+            Some((specificity, accepted))
         })
+        .max()
+        .is_some_and(|(_, accepted)| accepted)
 }
 
 #[cfg(test)]
@@ -276,6 +301,21 @@ mod tests {
     use http::{HeaderMap, HeaderValue, Request, StatusCode, header};
     use serde_json::{Value, json};
     use tangle_crypto::RelaySigner;
+
+    #[test]
+    fn accept_negotiation_honors_specificity_and_exact_media_type() {
+        for (value, expected) in [
+            ("application/nostr+json-extra", false),
+            ("APPLICATION/NOSTR+JSON; q=0.5", true),
+            ("*/*, application/nostr+json; q=0", false),
+            ("application/*", true),
+            ("text/html, */*; q=0", false),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.append(header::ACCEPT, HeaderValue::from_static(value));
+            assert_eq!(super::accepts_nostr_json(&headers), expected, "{value}");
+        }
+    }
     use tower::ServiceExt;
 
     #[test]
@@ -391,6 +431,8 @@ mod tests {
         );
         let response = base_relay_info_response(document.clone(), headers);
         assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::VARY], "Accept");
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
         assert_eq!(
             response.headers().get(header::CONTENT_TYPE).expect("type"),
             "application/nostr+json"

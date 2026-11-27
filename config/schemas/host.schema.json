@@ -56,7 +56,7 @@
       "additionalProperties": false,
       "properties": {
         "enabled": {
-          "type": "boolean"
+          "const": false
         },
         "trusted_peers": {
           "type": "array",

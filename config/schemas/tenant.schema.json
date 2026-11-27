@@ -203,7 +203,7 @@
       "properties": {
         "challenge_ttl_seconds": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 1
         },
         "created_at_skew_seconds": {
           "type": "integer",

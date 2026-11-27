@@ -8,9 +8,8 @@ use crate::{
     runtime::{RelayRuntime, RelayRuntimeHandle, TangleShutdownSignal},
     tenant::{CanonicalHost, TenantId, TenantRelayUrl, TenantSchema},
 };
-use http::{HeaderMap, header};
+use http::{HeaderMap, header, uri::Authority};
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
 
 #[derive(Debug, Clone)]
 pub struct TangleHostRuntime {
@@ -80,9 +79,9 @@ impl TangleHostRuntime {
     pub fn tenant_for_request(
         &self,
         headers: &HeaderMap,
-        peer_addr: SocketAddr,
+        uri_authority: Option<&Authority>,
     ) -> Result<&TenantRuntimeEntry, HostResolutionError> {
-        let host = resolve_request_host(headers, peer_addr, self.config.host().trusted_proxy())?;
+        let host = resolve_request_host(headers, uri_authority)?;
         self.registry
             .tenant_by_host(&host)
             .ok_or(HostResolutionError::Unknown)
@@ -516,57 +515,23 @@ fn active_tenants_ready(registry: &TenantRegistry) -> BaseRelayReadinessCheckSta
 
 fn resolve_request_host(
     headers: &HeaderMap,
-    peer_addr: SocketAddr,
-    trusted_proxy: &crate::config::TangleTrustedProxyConfig,
+    uri_authority: Option<&Authority>,
 ) -> Result<CanonicalHost, HostResolutionError> {
-    let forwarded_host = trusted_proxy_peer_enabled(trusted_proxy, peer_addr)
-        .then(|| forwarded_host_header(headers))
-        .flatten();
-    let host = forwarded_host
-        .or_else(|| {
-            headers
-                .get(header::HOST)
-                .and_then(|value| value.to_str().ok())
-        })
-        .ok_or(HostResolutionError::Missing)?;
-    let host = host
-        .split(',')
-        .next()
-        .map(str::trim)
-        .filter(|host| !host.is_empty())
-        .ok_or(HostResolutionError::Missing)?;
-    CanonicalHost::new(host).map_err(|_| HostResolutionError::Invalid)
-}
-
-fn trusted_proxy_peer_enabled(
-    trusted_proxy: &crate::config::TangleTrustedProxyConfig,
-    peer_addr: SocketAddr,
-) -> bool {
-    trusted_proxy.enabled()
-        && trusted_proxy
-            .trusted_peers()
-            .iter()
-            .any(|peer| peer == &peer_addr.ip().to_string() || peer == &peer_addr.to_string())
-}
-
-fn forwarded_host_header(headers: &HeaderMap) -> Option<&str> {
-    headers
-        .get("x-forwarded-host")
-        .and_then(|value| value.to_str().ok())
-        .or_else(|| {
-            headers
-                .get("forwarded")
-                .and_then(|value| value.to_str().ok())
-                .and_then(forwarded_host_value)
-        })
-}
-
-fn forwarded_host_value(value: &str) -> Option<&str> {
-    value.split(';').find_map(|part| {
-        let (name, value) = part.trim().split_once('=')?;
-        name.eq_ignore_ascii_case("host")
-            .then(|| value.trim_matches('"'))
-    })
+    let mut host_headers = headers.get_all(header::HOST).iter();
+    let host = host_headers.next().ok_or(HostResolutionError::Missing)?;
+    if host_headers.next().is_some() {
+        return Err(HostResolutionError::Invalid);
+    }
+    let host = CanonicalHost::new(host.to_str().map_err(|_| HostResolutionError::Invalid)?)
+        .map_err(|_| HostResolutionError::Invalid)?;
+    if let Some(authority) = uri_authority {
+        let authority =
+            CanonicalHost::new(authority.as_str()).map_err(|_| HostResolutionError::Invalid)?;
+        if authority != host {
+            return Err(HostResolutionError::Invalid);
+        }
+    }
+    Ok(host)
 }
 
 #[cfg(test)]

@@ -178,6 +178,11 @@ pub struct TangleTrustedProxyConfig {
 
 impl TangleTrustedProxyConfig {
     pub fn new(enabled: bool, trusted_peers: Vec<String>) -> Result<Self, BaseRelayError> {
+        if enabled {
+            return Err(BaseRelayError::invalid(
+                "trusted_proxy.enabled is unsupported in direct Host mode",
+            ));
+        }
         for peer in &trusted_peers {
             if peer.trim().is_empty() || peer.trim() != peer {
                 return Err(BaseRelayError::invalid(
@@ -1035,11 +1040,14 @@ pub fn parse_tenant_runtime_config_json(raw: &str) -> Result<TenantRuntimeConfig
     }
     let limits = BaseRelayRuntimeLimitsConfig::from_document(document.limits)?;
     let pocket_query = pocket_query_config_from_document(document.pocket_query, limits)?;
-    if document.auth.created_at_skew_seconds == 0 {
-        return Err(BaseRelayError::invalid(
-            "auth.created_at_skew_seconds must be greater than zero",
-        ));
-    }
+    require_positive_u64(
+        "auth.challenge_ttl_seconds",
+        document.auth.challenge_ttl_seconds,
+    )?;
+    require_positive_u64(
+        "auth.created_at_skew_seconds",
+        document.auth.created_at_skew_seconds,
+    )?;
     Ok(TenantRuntimeConfig {
         tenant_id,
         tenant_schema,
@@ -1535,6 +1543,29 @@ mod tests {
                 .expect_err("duplicate group setting")
                 .prefixed_message()
                 .contains("duplicate field")
+        );
+
+        tenant = first_tenant_value();
+        tenant["auth"]["challenge_ttl_seconds"] = json!(0);
+        assert!(
+            parse_tenant_runtime_config_json(&tenant.to_string())
+                .expect_err("unusable auth realm")
+                .prefixed_message()
+                .contains("auth.challenge_ttl_seconds")
+        );
+    }
+
+    #[test]
+    fn direct_host_config_rejects_enabling_forwarded_authority() {
+        let mut host: Value =
+            serde_json::from_str(include_str!("../../../config/tangle.host.example.json"))
+                .expect("host fixture");
+        host["trusted_proxy"]["enabled"] = json!(true);
+        assert!(
+            parse_tangle_host_runtime_config_json(&host.to_string())
+                .expect_err("forwarded mode is disabled")
+                .prefixed_message()
+                .contains("direct Host")
         );
     }
 

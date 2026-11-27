@@ -192,6 +192,20 @@ standalone functional acceptance, independent conformance, and target capacity.
   concurrent opens at the configured cap, sibling cleanup after startup failure,
   listener bind failure, WebSocket drain, and a clean binary exit on SIGTERM.
 
+### TANGLE-03 routing and AUTH evidence
+
+- The host requires exactly one canonical Host and rejects conflicting URI
+  authorities. Both forwarding headers are ignored and config validation
+  refuses to enable forwarded routing in the direct Host deployment.
+- NIP-11 varies on `Accept` and carries `Cache-Control: no-store`. A valid
+  tenant authority is resolved before content negotiation or WebSocket dispatch.
+  AUTH validates the tenant realm and the session-specific challenge.
+- Routed format, locked all-target workspace check, strict Clippy and 288
+  `tangle` and `tangle_runtime` tests passed. Direct router requests rejected
+  duplicate and conflicting authorities. Binary and socket tests verified
+  tenant NIP-11, AUTH scope and exact zero stored AUTH events with no live AUTH
+  delivery. Both schemas accepted the examples and rejected invalid settings.
+
 ## Handoff step disposition
 
 `Reuse` identifies current code or tests to preserve and requalify.
