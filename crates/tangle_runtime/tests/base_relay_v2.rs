@@ -18,7 +18,7 @@ use tangle_protocol::{
     filter_from_value, filter_to_value, parse_client_message, parse_event_json,
 };
 use tangle_runtime::{
-    config::{BaseRelayRuntimeConfig, parse_base_relay_runtime_config_json},
+    config::BaseRelayRuntimeConfig,
     errors::BaseRelayError,
     groups::{GroupCheckpointStatus, validate_group_extra_tables},
     nip11::BaseRelayInfoConfig,
@@ -3077,12 +3077,10 @@ fn runtime_config(groups_enabled: bool) -> BaseRelayRuntimeConfig {
     } else {
         serde_json::json!({"enabled": false})
     };
-    parse_base_relay_runtime_config_json(
-        &serde_json::json!({
-            "server": {
-                "listen_addr": "127.0.0.1:0",
-                "relay_url": TANGLE_V2_RELAY_URL
-            },
+    BaseRelayRuntimeConfig::from_embedded_config(
+        "127.0.0.1:0".parse().expect("listen address"),
+        TANGLE_V2_RELAY_URL.to_owned(),
+        serde_json::from_value(serde_json::json!({
             "pocket": {
                 "data_directory": "runtime/pocket",
                 "sync_policy": "flush_on_shutdown",
@@ -3148,8 +3146,8 @@ fn runtime_config(groups_enabled: bool) -> BaseRelayRuntimeConfig {
                     "broad": {"window_seconds": 60, "max_hits": 20}
                 }
             }
-        })
-        .to_string(),
+        }))
+        .expect("embedded settings"),
     )
     .expect("runtime config")
 }

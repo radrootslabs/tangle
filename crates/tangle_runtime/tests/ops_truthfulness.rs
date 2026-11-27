@@ -8,7 +8,7 @@ use tangle_protocol::{
     UnsignedEvent, event_to_value,
 };
 use tangle_runtime::{
-    config::{BaseRelayRuntimeConfig, parse_base_relay_runtime_config_json},
+    config::BaseRelayRuntimeConfig,
     errors::BaseRelayError,
     logging::{TANGLE_LOG_REDACTED, TangleLogRedactor},
     nip11::BaseRelayInfoConfig,
@@ -268,12 +268,10 @@ fn operations_surfaces_match_enforced_runtime_contracts() {
 }
 
 fn runtime_config(root: &Path) -> BaseRelayRuntimeConfig {
-    parse_base_relay_runtime_config_json(
-        &json!({
-            "server": {
-                "listen_addr": "127.0.0.1:0",
-                "relay_url": TANGLE_V2_RELAY_URL
-            },
+    BaseRelayRuntimeConfig::from_embedded_config(
+        "127.0.0.1:0".parse().expect("listen address"),
+        TANGLE_V2_RELAY_URL.to_owned(),
+        serde_json::from_value(json!({
             "pocket": {
                 "data_directory": root.join("pocket"),
                 "sync_policy": "flush_on_shutdown",
@@ -345,8 +343,8 @@ fn runtime_config(root: &Path) -> BaseRelayRuntimeConfig {
                     "broad": {"window_seconds": 60, "max_hits": 20}
                 }
             }
-        })
-        .to_string(),
+        }))
+        .expect("embedded settings"),
     )
     .expect("config")
 }

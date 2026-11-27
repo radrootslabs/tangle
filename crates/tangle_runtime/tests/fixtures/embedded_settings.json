@@ -1,8 +1,4 @@
 {
-  "server": {
-    "listen_addr": "0.0.0.0:7000",
-    "relay_url": "wss://relay.radroots.test"
-  },
   "pocket": {
     "data_directory": "runtime/pocket",
     "sync_policy": "flush_on_shutdown",

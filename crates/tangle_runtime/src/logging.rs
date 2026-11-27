@@ -397,7 +397,7 @@ mod tests {
         TangleModerationAuditResult, TangleRuntimeLogSummary, log_group_moderation_audit,
         log_runtime_config_loaded, sanitize_error_message,
     };
-    use crate::config::parse_base_relay_runtime_config_json;
+
     use crate::pocket_conversion::tangle_event_to_pocket;
     use std::{
         io,
@@ -430,8 +430,13 @@ mod tests {
 
     #[test]
     fn runtime_log_summary_never_contains_relay_secret() {
-        let raw = include_str!("../../../config/tangle.example.json");
-        let config = parse_base_relay_runtime_config_json(raw).expect("config");
+        let config = crate::config::BaseRelayRuntimeConfig::from_embedded_config(
+            "0.0.0.0:7000".parse().expect("listen address"),
+            "wss://relay.radroots.test".to_owned(),
+            serde_json::from_str(include_str!("../tests/fixtures/embedded_settings.json"))
+                .expect("embedded settings"),
+        )
+        .expect("config");
         let secret = "7".repeat(64);
         let summary = TangleRuntimeLogSummary::from_config(&config);
 
@@ -445,8 +450,13 @@ mod tests {
 
     #[test]
     fn structured_runtime_config_log_redacts_relay_secret() {
-        let raw = include_str!("../../../config/tangle.example.json");
-        let config = parse_base_relay_runtime_config_json(raw).expect("config");
+        let config = crate::config::BaseRelayRuntimeConfig::from_embedded_config(
+            "0.0.0.0:7000".parse().expect("listen address"),
+            "wss://relay.radroots.test".to_owned(),
+            serde_json::from_str(include_str!("../tests/fixtures/embedded_settings.json"))
+                .expect("embedded settings"),
+        )
+        .expect("config");
         let secret = "7".repeat(64);
         let writer = CapturedWriter::default();
         let subscriber = tracing_subscriber::fmt()

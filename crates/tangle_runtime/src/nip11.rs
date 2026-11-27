@@ -296,7 +296,7 @@ fn accepts_nostr_json(headers: &HeaderMap) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{BaseRelayInfoConfig, base_relay_info_response, base_relay_info_router};
-    use crate::config::{BaseRelayRuntimeConfig, parse_base_relay_runtime_config_json};
+    use crate::config::BaseRelayRuntimeConfig;
     use axum::body::to_bytes;
     use http::{HeaderMap, HeaderValue, Request, StatusCode, header};
     use serde_json::{Value, json};
@@ -556,12 +556,10 @@ mod tests {
     }
 
     fn runtime_config(groups: Value) -> BaseRelayRuntimeConfig {
-        parse_base_relay_runtime_config_json(
-            &json!({
-                "server": {
-                    "listen_addr": "127.0.0.1:0",
-                    "relay_url": "wss://relay.radroots.test"
-                },
+        BaseRelayRuntimeConfig::from_embedded_config(
+            "127.0.0.1:0".parse().expect("listen address"),
+            "wss://relay.radroots.test".to_owned(),
+            serde_json::from_value(json!({
                 "pocket": {
                     "data_directory": "runtime/pocket",
                     "sync_policy": "flush_on_shutdown",
@@ -627,8 +625,8 @@ mod tests {
                         "broad": {"window_seconds": 60, "max_hits": 20}
                     }
                 }
-            })
-            .to_string(),
+            }))
+            .expect("embedded settings"),
         )
         .expect("runtime config")
     }

@@ -3316,7 +3316,7 @@ mod tests {
         RuntimeClientMessage, TangleBroadQueryReason, TangleClientRateLimitContext,
         TangleQueryClassification, TangleQueryClassifier, TangleRuntimeLimits,
     };
-    use crate::config::{BaseRelayRuntimeConfig, parse_base_relay_runtime_config_json};
+    use crate::config::BaseRelayRuntimeConfig;
     use crate::event_bus::{TangleEventBus, TangleEventReceiveError, TangleEventReceiver};
     use crate::rate_limits::{TangleRateLimitKey, TangleRateLimitQueryClass, TangleRateLimitScope};
     use crate::relay::auth::BaseAuthState;
@@ -6960,10 +6960,6 @@ mod tests {
         public_join: bool,
     ) -> BaseRelayRuntimeConfig {
         let raw = json!({
-            "server": {
-                "listen_addr": "127.0.0.1:0",
-                "relay_url": "wss://relay.radroots.test"
-            },
             "pocket": {
                 "data_directory": root.join("pocket"),
                 "sync_policy": "flush_on_shutdown",
@@ -7038,9 +7034,13 @@ mod tests {
                     "broad": {"window_seconds": 60, "max_hits": 20}
                 }
             }
-        })
-        .to_string();
-        parse_base_relay_runtime_config_json(&raw).expect("config")
+        });
+        BaseRelayRuntimeConfig::from_embedded_config(
+            "127.0.0.1:0".parse().expect("listen address"),
+            "wss://relay.radroots.test".to_owned(),
+            serde_json::from_value(raw).expect("embedded settings"),
+        )
+        .expect("config")
     }
 
     async fn authenticated_runtime_state(

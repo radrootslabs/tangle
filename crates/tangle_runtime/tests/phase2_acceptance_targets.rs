@@ -25,8 +25,8 @@ use tangle_protocol::{
 };
 use tangle_runtime::{
     config::{
-        BaseRelayRuntimeConfig, TangleHostRuntimeConfigSet, parse_base_relay_runtime_config_json,
-        parse_tangle_host_runtime_config_json, parse_tenant_runtime_config_json,
+        BaseRelayRuntimeConfig, TangleHostRuntimeConfigSet, parse_tangle_host_runtime_config_json,
+        parse_tenant_runtime_config_json,
     },
     errors::BaseRelayError,
     host::TangleHostRuntime,
@@ -1627,20 +1627,21 @@ fn protected_events_require_author_auth_before_nip70_is_advertised() {
 #[test]
 fn negentropy_remains_unconfigurable_and_unadvertised_until_read_gated() {
     let root = temp_root("acceptance-negentropy");
-    let mut raw = runtime_config_value(&root, SocketAddr::from(([127, 0, 0, 1], 0)));
+    let mut raw = runtime_config_value(&root);
     raw.as_object_mut()
         .expect("config object")
         .insert("negentropy".to_owned(), json!({"enabled": true}));
 
-    let error =
-        parse_base_relay_runtime_config_json(&raw.to_string()).expect_err("negentropy rejected");
-    assert!(error.message().contains("unknown field `negentropy`"));
+    let error = serde_json::from_value::<tangle_runtime::config::EmbeddedRelayConfig>(raw.clone())
+        .err()
+        .expect("negentropy rejected");
+    assert!(error.to_string().contains("unknown field `negentropy`"));
 
     raw.as_object_mut()
         .expect("config object")
         .remove("negentropy")
         .expect("negentropy field");
-    let config = parse_base_relay_runtime_config_json(&raw.to_string()).expect("config");
+    let config = runtime_from_settings(SocketAddr::from(([127, 0, 0, 1], 0)), raw);
     let document = BaseRelayInfoConfig::new("tangle", &config)
         .expect("info config")
         .build_document()
@@ -2394,8 +2395,16 @@ async fn private_relay_generated_events_reach_authorized_websocket_subscribers()
 }
 
 fn runtime_config(root: &Path, listen_addr: SocketAddr) -> BaseRelayRuntimeConfig {
-    parse_base_relay_runtime_config_json(&runtime_config_value(root, listen_addr).to_string())
-        .expect("config")
+    runtime_from_settings(listen_addr, runtime_config_value(root))
+}
+
+fn runtime_from_settings(listen_addr: SocketAddr, settings: Value) -> BaseRelayRuntimeConfig {
+    BaseRelayRuntimeConfig::from_embedded_config(
+        listen_addr,
+        "wss://relay.radroots.test".to_owned(),
+        serde_json::from_value(settings).expect("embedded settings"),
+    )
+    .expect("config")
 }
 
 fn host_runtime(root: &Path, listen_addr: SocketAddr) -> TangleHostRuntime {
@@ -2499,12 +2508,8 @@ fn host_runtime(root: &Path, listen_addr: SocketAddr) -> TangleHostRuntime {
     TangleHostRuntime::open(config).expect("host runtime")
 }
 
-fn runtime_config_value(root: &Path, listen_addr: SocketAddr) -> Value {
+fn runtime_config_value(root: &Path) -> Value {
     json!({
-        "server": {
-            "listen_addr": listen_addr.to_string(),
-            "relay_url": "wss://relay.radroots.test"
-        },
         "pocket": {
             "data_directory": root.join("pocket"),
             "sync_policy": "flush_on_shutdown",

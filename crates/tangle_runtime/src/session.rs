@@ -831,7 +831,7 @@ mod tests {
         keepalive_timeout_close_message, outbound_queue_full_close_message,
     };
     use crate::{
-        config::{BaseRelayRuntimeConfig, parse_base_relay_runtime_config_json},
+        config::BaseRelayRuntimeConfig,
         errors::BaseRelayError,
         event_bus::TangleEventReceiver,
         rate_limits::{TangleRateLimitKey, TangleRateLimitScope},
@@ -2198,10 +2198,6 @@ mod tests {
 
     fn runtime_config_with_groups(root: &Path) -> BaseRelayRuntimeConfig {
         let raw = json!({
-            "server": {
-                "listen_addr": "127.0.0.1:0",
-                "relay_url": "wss://relay.radroots.test"
-            },
             "pocket": {
                 "data_directory": root.join("pocket"),
                 "sync_policy": "flush_on_shutdown",
@@ -2276,9 +2272,13 @@ mod tests {
                     "broad": {"window_seconds": 60, "max_hits": 20}
                 }
             }
-        })
-        .to_string();
-        parse_base_relay_runtime_config_json(&raw).expect("config")
+        });
+        BaseRelayRuntimeConfig::from_embedded_config(
+            "127.0.0.1:0".parse().expect("listen address"),
+            "wss://relay.radroots.test".to_owned(),
+            serde_json::from_value(raw).expect("embedded settings"),
+        )
+        .expect("config")
     }
 
     fn runtime_config_with_outbound_queue(
@@ -2286,10 +2286,6 @@ mod tests {
         per_connection_outbound_queue: usize,
     ) -> BaseRelayRuntimeConfig {
         let raw = json!({
-            "server": {
-                "listen_addr": "127.0.0.1:0",
-                "relay_url": "wss://relay.radroots.test"
-            },
             "pocket": {
                 "data_directory": root.join("pocket"),
                 "sync_policy": "flush_on_shutdown",
@@ -2357,9 +2353,13 @@ mod tests {
                     "broad": {"window_seconds": 60, "max_hits": 20}
                 }
             }
-        })
-        .to_string();
-        parse_base_relay_runtime_config_json(&raw).expect("config")
+        });
+        BaseRelayRuntimeConfig::from_embedded_config(
+            "127.0.0.1:0".parse().expect("listen address"),
+            "wss://relay.radroots.test".to_owned(),
+            serde_json::from_value(raw).expect("embedded settings"),
+        )
+        .expect("config")
     }
 
     fn session_limits(per_connection_outbound_queue: usize) -> TangleRuntimeLimits {

@@ -861,19 +861,6 @@ impl Default for TenantBackupExportConfigDocument {
     }
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct BaseRelayRuntimeConfigDocument {
-    server: BaseRelayServerConfigDocument,
-    pocket: BaseRelayPocketConfigDocument,
-    groups: serde_json::Value,
-    auth: BaseRelayAuthConfigDocument,
-    limits: BaseRelayRuntimeLimitsDocument,
-    rate_limits: BaseRelayRateLimitsDocument,
-    #[serde(default)]
-    observability: BaseRelayObservabilityConfigDocument,
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EmbeddedRelayConfig {
@@ -884,13 +871,6 @@ pub struct EmbeddedRelayConfig {
     rate_limits: BaseRelayRateLimitsDocument,
     #[serde(default)]
     observability: BaseRelayObservabilityConfigDocument,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct BaseRelayServerConfigDocument {
-    listen_addr: String,
-    relay_url: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1146,36 +1126,6 @@ fn reject_legacy_single_relay_config(raw: &str) -> Result<(), BaseRelayError> {
         ));
     }
     Ok(())
-}
-
-pub fn parse_base_relay_runtime_config_json(
-    raw: &str,
-) -> Result<BaseRelayRuntimeConfig, BaseRelayError> {
-    let document =
-        serde_json::from_str::<BaseRelayRuntimeConfigDocument>(raw).map_err(|error| {
-            BaseRelayError::invalid(format!(
-                "base relay runtime config JSON is invalid: {error}"
-            ))
-        })?;
-    let listen_addr = document
-        .server
-        .listen_addr
-        .parse::<SocketAddr>()
-        .map_err(|error| {
-            BaseRelayError::invalid(format!("server.listen_addr is invalid: {error}"))
-        })?;
-    BaseRelayRuntimeConfig::from_embedded_config(
-        listen_addr,
-        document.server.relay_url,
-        EmbeddedRelayConfig {
-            pocket: document.pocket,
-            groups: document.groups,
-            auth: document.auth,
-            limits: document.limits,
-            rate_limits: document.rate_limits,
-            observability: document.observability,
-        },
-    )
 }
 
 impl BaseRelayRuntimeConfig {
@@ -1496,8 +1446,8 @@ pub(crate) fn canonical_store_path(path: &Path) -> Result<PathBuf, BaseRelayErro
 #[cfg(test)]
 mod tests {
     use super::{
-        BaseRelayTracingFormat, TangleHostRuntimeConfigSet, TenantRuntimeConfig,
-        parse_base_relay_runtime_config_json, parse_tangle_host_runtime_config_json,
+        BaseRelayRuntimeConfig, BaseRelayTracingFormat, EmbeddedRelayConfig,
+        TangleHostRuntimeConfigSet, TenantRuntimeConfig, parse_tangle_host_runtime_config_json,
         parse_tenant_runtime_config_json,
     };
     use serde_json::{Value, json};
@@ -1561,7 +1511,7 @@ mod tests {
 
     #[test]
     fn tangle_v1_mvp_config_rejects_legacy_single_relay_shape() {
-        let raw = include_str!("../../../config/tangle.example.json");
+        let raw = r#"{"server":{"listen_addr":"127.0.0.1:0"}}"#;
 
         assert_eq!(
             parse_tangle_host_runtime_config_json(raw)
@@ -1857,33 +1807,37 @@ mod tests {
         tenant_from_value(value)
     }
 
-    #[test]
-    fn embedded_config_matches_the_compatibility_parser() {
-        let raw = include_str!("../../../config/tangle.example.json");
-        let mut body: serde_json::Value = serde_json::from_str(raw).expect("relay config");
-        let body_fields = body.as_object_mut().expect("relay config object");
-        assert!(body_fields.remove("server").is_some());
-        let embedded = serde_json::from_value::<super::EmbeddedRelayConfig>(body)
-            .expect("embedded relay config");
-        let config = super::BaseRelayRuntimeConfig::from_embedded_config(
-            "0.0.0.0:7000".parse().expect("listen address"),
+    fn embedded_fixture(
+        raw: &str,
+    ) -> Result<BaseRelayRuntimeConfig, crate::errors::BaseRelayError> {
+        let settings: EmbeddedRelayConfig = serde_json::from_str(raw)
+            .map_err(|error| crate::errors::BaseRelayError::invalid(error.to_string()))?;
+        BaseRelayRuntimeConfig::from_embedded_config(
+            "0.0.0.0:7000".parse().expect("fixture listen address"),
             "wss://relay.radroots.test".to_owned(),
-            embedded,
+            settings,
         )
-        .expect("runtime config");
-        assert_eq!(
-            config,
-            parse_base_relay_runtime_config_json(raw).expect("legacy")
-        );
-        assert!(serde_json::from_str::<super::EmbeddedRelayConfig>(raw).is_err());
     }
 
     #[test]
-    fn base_relay_runtime_config_parses_v2_production_example() {
-        let config = parse_base_relay_runtime_config_json(include_str!(
-            "../../../config/tangle.example.json"
-        ))
-        .expect("config");
+    fn embedded_settings_reject_server_shaped_documents() {
+        let mut settings: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/embedded_settings.json"))
+                .expect("settings");
+        settings["server"] =
+            json!({"listen_addr": "127.0.0.1:0", "relay_url": "wss://relay.radroots.test"});
+        assert!(
+            embedded_fixture(&settings.to_string())
+                .expect_err("server field")
+                .message()
+                .contains("unknown field `server`")
+        );
+    }
+
+    #[test]
+    fn base_relay_runtime_config_parses_embedded_settings() {
+        let config = embedded_fixture(include_str!("../tests/fixtures/embedded_settings.json"))
+            .expect("config");
 
         assert_eq!(config.listen_addr().to_string(), "0.0.0.0:7000");
         assert_eq!(config.relay_url(), "wss://relay.radroots.test");
@@ -1966,10 +1920,6 @@ mod tests {
     #[test]
     fn base_relay_runtime_config_rejects_zero_auth_skew() {
         let raw = r#"{
-            "server": {
-                "listen_addr": "127.0.0.1:0",
-                "relay_url": "wss://relay.radroots.test"
-            },
             "pocket": {
                 "data_directory": "runtime/pocket",
                 "sync_policy": "flush_on_shutdown",
@@ -2040,7 +1990,7 @@ mod tests {
         }"#;
 
         assert_eq!(
-            parse_base_relay_runtime_config_json(raw)
+            embedded_fixture(raw)
                 .expect_err("zero skew")
                 .prefixed_message(),
             "invalid: auth.created_at_skew_seconds must be greater than zero"
@@ -2050,10 +2000,6 @@ mod tests {
     #[test]
     fn base_relay_runtime_config_rejects_unknown_fields() {
         let unknown_top_level = r#"{
-            "server": {
-                "listen_addr": "127.0.0.1:0",
-                "relay_url": "wss://relay.radroots.test"
-            },
             "pocket": {
                 "data_directory": "runtime/pocket",
                 "sync_policy": "flush_on_shutdown",
@@ -2124,17 +2070,13 @@ mod tests {
             "ignored": true
         }"#;
         assert!(
-            parse_base_relay_runtime_config_json(unknown_top_level)
+            embedded_fixture(unknown_top_level)
                 .expect_err("unknown top-level field")
                 .prefixed_message()
                 .contains("unknown field `ignored`")
         );
 
         let unknown_nested = r#"{
-            "server": {
-                "listen_addr": "127.0.0.1:0",
-                "relay_url": "wss://relay.radroots.test"
-            },
             "pocket": {
                 "data_directory": "runtime/pocket",
                 "sync_policy": "flush_on_shutdown",
@@ -2205,7 +2147,7 @@ mod tests {
             }
         }"#;
         assert!(
-            parse_base_relay_runtime_config_json(unknown_nested)
+            embedded_fixture(unknown_nested)
                 .expect_err("unknown nested field")
                 .prefixed_message()
                 .contains("unknown field `max_unimplemented_limit`")
@@ -2214,23 +2156,23 @@ mod tests {
 
     #[test]
     fn base_relay_runtime_config_rejects_removed_pocket_options() {
-        let raw = include_str!("../../../config/tangle.example.json").replace(
+        let raw = include_str!("../tests/fixtures/embedded_settings.json").replace(
             "    \"data_directory\": \"runtime/pocket\",\n",
             "    \"data_directory\": \"runtime/pocket\",\n    \"map_size_bytes\": 1073741824,\n",
         );
         assert!(
-            parse_base_relay_runtime_config_json(&raw)
+            embedded_fixture(&raw)
                 .expect_err("removed map size")
                 .prefixed_message()
                 .contains("unknown field `map_size_bytes`")
         );
 
-        let raw = include_str!("../../../config/tangle.example.json").replace(
+        let raw = include_str!("../tests/fixtures/embedded_settings.json").replace(
             "    \"data_directory\": \"runtime/pocket\",\n",
             "    \"data_directory\": \"runtime/pocket\",\n    \"reader_slots\": 128,\n",
         );
         assert!(
-            parse_base_relay_runtime_config_json(&raw)
+            embedded_fixture(&raw)
                 .expect_err("removed readers")
                 .prefixed_message()
                 .contains("unknown field `reader_slots`")
@@ -2239,23 +2181,23 @@ mod tests {
 
     #[test]
     fn base_relay_runtime_config_validates_pocket_query_controls() {
-        let raw = include_str!("../../../config/tangle.example.json").replace(
+        let raw = include_str!("../tests/fixtures/embedded_settings.json").replace(
             "    \"allow_scrape_if_limited_to\": 100,\n",
             "    \"allow_scrape_if_limited_to\": 501,\n",
         );
         assert_eq!(
-            parse_base_relay_runtime_config_json(&raw)
+            embedded_fixture(&raw)
                 .expect_err("query scrape limit")
                 .prefixed_message(),
             "invalid: pocket.query.allow_scrape_if_limited_to must be less than or equal to limits.max_limit"
         );
 
-        let raw = include_str!("../../../config/tangle.example.json").replace(
+        let raw = include_str!("../tests/fixtures/embedded_settings.json").replace(
             "    \"allow_scrape_if_max_seconds\": 3600\n",
             "    \"allow_scrape_if_max_seconds\": 86401\n",
         );
         assert_eq!(
-            parse_base_relay_runtime_config_json(&raw)
+            embedded_fixture(&raw)
                 .expect_err("query scrape window")
                 .prefixed_message(),
             "invalid: pocket.query.allow_scrape_if_max_seconds must be less than or equal to 86400"
@@ -2264,10 +2206,10 @@ mod tests {
 
     #[test]
     fn base_relay_runtime_config_requires_explicit_query_complexity() {
-        let raw = include_str!("../../../config/tangle.example.json")
+        let raw = include_str!("../tests/fixtures/embedded_settings.json")
             .replace("    \"max_query_complexity\": 2048,\n", "");
         assert!(
-            parse_base_relay_runtime_config_json(&raw)
+            embedded_fixture(&raw)
                 .expect_err("missing query complexity")
                 .prefixed_message()
                 .contains("missing field `max_query_complexity`")
@@ -2276,56 +2218,56 @@ mod tests {
 
     #[test]
     fn base_relay_runtime_config_requires_ip_scoped_rate_limits() {
-        let raw = include_str!("../../../config/tangle.example.json").replace(
+        let raw = include_str!("../tests/fixtures/embedded_settings.json").replace(
             "      \"per_ip\": {\n        \"window_seconds\": 60,\n        \"max_hits\": 120\n      },\n",
             "",
         );
         assert!(
-            parse_base_relay_runtime_config_json(&raw)
+            embedded_fixture(&raw)
                 .expect_err("missing auth ip")
                 .prefixed_message()
                 .contains("missing field `per_ip`")
         );
 
-        let raw = include_str!("../../../config/tangle.example.json").replace(
+        let raw = include_str!("../tests/fixtures/embedded_settings.json").replace(
             "      \"failures\": {\n        \"window_seconds\": 300,\n        \"max_hits\": 5\n      },\n      \"failures_per_ip\": {\n        \"window_seconds\": 300,\n        \"max_hits\": 20\n      }\n",
             "      \"failures\": {\n        \"window_seconds\": 300,\n        \"max_hits\": 5\n      }\n",
         );
         assert!(
-            parse_base_relay_runtime_config_json(&raw)
+            embedded_fixture(&raw)
                 .expect_err("missing auth failure ip")
                 .prefixed_message()
                 .contains("missing field `failures_per_ip`")
         );
 
-        let raw = include_str!("../../../config/tangle.example.json").replace(
+        let raw = include_str!("../tests/fixtures/embedded_settings.json").replace(
             "      \"per_ip\": {\n        \"window_seconds\": 60,\n        \"max_hits\": 600\n      },\n",
             "",
         );
         assert!(
-            parse_base_relay_runtime_config_json(&raw)
+            embedded_fixture(&raw)
                 .expect_err("missing event ip")
                 .prefixed_message()
                 .contains("missing field `per_ip`")
         );
 
-        let raw = include_str!("../../../config/tangle.example.json").replace(
+        let raw = include_str!("../tests/fixtures/embedded_settings.json").replace(
             "      \"write_per_ip\": {\n        \"window_seconds\": 60,\n        \"max_hits\": 300\n      },\n",
             "",
         );
         assert!(
-            parse_base_relay_runtime_config_json(&raw)
+            embedded_fixture(&raw)
                 .expect_err("missing group write ip")
                 .prefixed_message()
                 .contains("missing field `write_per_ip`")
         );
 
-        let raw = include_str!("../../../config/tangle.example.json").replace(
+        let raw = include_str!("../tests/fixtures/embedded_settings.json").replace(
             "      \"join_flow\": {\n        \"window_seconds\": 300,\n        \"max_hits\": 10\n      },\n      \"join_flow_per_ip\": {\n        \"window_seconds\": 300,\n        \"max_hits\": 30\n      }\n",
             "      \"join_flow\": {\n        \"window_seconds\": 300,\n        \"max_hits\": 10\n      }\n",
         );
         assert!(
-            parse_base_relay_runtime_config_json(&raw)
+            embedded_fixture(&raw)
                 .expect_err("missing group join ip")
                 .prefixed_message()
                 .contains("missing field `join_flow_per_ip`")

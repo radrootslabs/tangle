@@ -18,7 +18,7 @@ use tangle_protocol::{
     UnixTimestamp, UnsignedEvent, event_to_value, filter_from_value, filter_to_value,
 };
 use tangle_runtime::{
-    config::{BaseRelayRuntimeConfig, parse_base_relay_runtime_config_json},
+    config::BaseRelayRuntimeConfig,
     relay::{
         auth::BaseAuthState,
         core::{BaseRelay, BaseRelayLimitSettings, BaseRelayLimits},
@@ -2386,10 +2386,6 @@ fn bench_store_config(run_name: &str) -> Result<PocketStoreConfig, String> {
 
 fn bench_runtime_config(root: &Path) -> Result<BaseRelayRuntimeConfig, String> {
     let raw = json!({
-        "server": {
-            "listen_addr": "127.0.0.1:0",
-            "relay_url": TANGLE_V2_RELAY_URL
-        },
         "pocket": {
             "data_directory": root.join("pocket"),
             "sync_policy": "flush_on_shutdown",
@@ -2460,9 +2456,13 @@ fn bench_runtime_config(root: &Path) -> Result<BaseRelayRuntimeConfig, String> {
                 "broad": {"window_seconds": 60, "max_hits": 20}
             }
         }
-    })
-    .to_string();
-    parse_base_relay_runtime_config_json(&raw).map_err(|error| error.to_string())
+    });
+    BaseRelayRuntimeConfig::from_embedded_config(
+        "127.0.0.1:0".parse().expect("listen address"),
+        TANGLE_V2_RELAY_URL.to_owned(),
+        serde_json::from_value(raw).map_err(|error| error.to_string())?,
+    )
+    .map_err(|error| error.to_string())
 }
 
 fn bench_temp_root(run_name: &str) -> PathBuf {
